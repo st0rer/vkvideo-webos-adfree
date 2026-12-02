@@ -197,6 +197,44 @@ test('VideoPlayer - Live Stream Mode disables seek and shows LIVE badge', async 
   player.video.currentTime = 50;
   player.seekProgressive(10);
   assert.equal(player.isSeeking, false, 'Seek must be blocked on Live streams');
+
+  // Verify live stream hides seek controls and disables track focus
+  const rewindBtn = globalThis.document.getElementById('btn-rewind');
+  const speedBtn = globalThis.document.getElementById('btn-speed');
+  const track = globalThis.document.getElementById('progress-track');
+  assert.equal(rewindBtn.style.display, 'none', 'Rewind button must be hidden in Live mode');
+  assert.equal(speedBtn.style.display, 'none', 'Speed button must be hidden in Live mode');
+  assert.equal(track.classList.contains('focusable'), false, 'Progress track must not be focusable in Live mode');
+  player.close();
+});
+
+test('VideoPlayer - loadAndPlay resets stale progress bar widths and speed label for new video', async () => {
+  const app = new MockApp();
+  const player = new VideoPlayer(app);
+
+  // Set up mock speed button with span
+  const speedBtn = globalThis.document.getElementById('btn-speed');
+  const spanEl = { textContent: 'Скорость' };
+  speedBtn.querySelector = () => spanEl;
+
+  player.setSpeed(1.5);
+  assert.equal(spanEl.textContent, 'Скорость · 1.5x');
+
+  // Simulate previous playback position on bars
+  player.progressBar.style.width = '75%';
+  player.thumb.style.left = '75%';
+  player.bufferedBar.style.width = '90%';
+
+  player.loadAndPlay({
+    id: '-900_1',
+    title: 'Новое видео',
+    streams: { mp4_1080: 'https://cdn.vk.com/new.mp4' }
+  });
+
+  assert.equal(player.progressBar.style.width, '0%', 'Progress bar must reset immediately on new loadAndPlay');
+  assert.equal(player.thumb.style.left, '0%', 'Progress thumb must reset immediately on new loadAndPlay');
+  assert.equal(player.bufferedBar.style.width, '0%', 'Buffered bar must reset immediately on new loadAndPlay');
+  assert.equal(spanEl.textContent, 'Скорость', 'Speed label must reset to default on new video');
   player.close();
 });
 
@@ -427,6 +465,204 @@ test('VideoPlayer - Throttles timeupdate storage writes and flushes progress cle
     assert.equal(lastSavedArgs.cur, 122);
     assert.equal(refreshedVideoId, '-900_900', 'Closing player must refresh card progress bar');
     assert.equal(player.video.playbackRate, 1.0, 'Closing player must reset playbackRate to 1.0');
+  } finally {
+    player.close();
+  }
+});
+
+test('VideoPlayer - parseSponsorSegments and auto-skip integration chapters without false positives', async () => {
+  const app = new MockApp();
+  const player = new VideoPlayer(app);
+
+  const realLikeDesc = `
+Dreame X60 Pro Ultra Matrix сам умеет менять щетки. https://clc.to/test
+Творческий вечер 20.12.2026 | 19:00 | КЗ Москва
+0:00 — Интро: неудачные новинки Apple
+04:46 — Распаковка: корпус и экран
+07:52 — Интеграция: робот-пылесос Dreame X60 Pro Ultra Matrix
+10:14 — Железо и настройка через iPhone
+14:15 — Подписка на ЧТИВО
+15:35 — Итоги выпуска
+Реклама. erid: 2W5zFJkpMj8
+  `;
+
+  try {
+    player.loadAndPlay({
+      id: '-31038184_456244882',
+      title: 'Тест автопропуска интеграций',
+      description: realLikeDesc,
+      duration: 1400,
+      streams: { hls: 'https://cdn.vk.com/adskip.m3u8' }
+    });
+    player.video.duration = 1400;
+
+    assert.equal(player.sponsorSegments.length, 2, 'Must detect both ad integration and self-promo chapters (ignoring 0:00 Интро and 19:00 concert date)');
+    assert.deepEqual(
+      player.sponsorSegments.map(s => ({ start: s.start, end: s.end })),
+      [
+        { start: 472, end: 614 },
+        { start: 855, end: 935 }
+      ]
+    );
+
+    // Entering integration at 7:55 (475s) -> auto-skips to 10:14 (614s)
+    player.video.currentTime = 475;
+    player.onTimeUpdate();
+    assert.equal(player.video.currentTime, 614, 'Player must auto-skip sponsor integration end-to-end');
+    assert.ok(app.toasts.some(t => t.includes('Пропущена интеграция')), 'Auto-skip must notify user with toast');
+
+    // Manual rewind back into the skipped segment does NOT trap the user in a skip loop
+    player.video.currentTime = 480;
+    player.onTimeUpdate();
+    assert.equal(player.video.currentTime, 480, 'Rewinding manually into already skipped segment must stay there');
+
+    // Entering second promo segment at 14:20 (860s) -> auto-skips to 15:35 (935s)
+    player.video.currentTime = 860;
+    player.onTimeUpdate();
+    assert.equal(player.video.currentTime, 935, 'Second sponsor/promo segment must also auto-skip');
+  } finally {
+    player.close();
+  }
+});
+
+test('VideoPlayer - reports started history record and segments >= 30s cleanly without merging skipped gaps', async () => {
+  const startedCalls = [];
+  const segmentCalls = [];
+  const app = new MockApp();
+  app.api = {
+    reportVideoStarted(videoId) { startedCalls.push(videoId); return Promise.resolve(true); },
+    reportWatchSegments(videoId, segs, tc) { segmentCalls.push({ videoId, segs, tc }); return Promise.resolve(true); }
+  };
+
+  const player = new VideoPlayer(app);
+  player.loadAndPlay({
+    id: '-123_456',
+    title: 'Синхронизация с сервером',
+    duration: 1000,
+    trackCode: 'tc_test_1',
+    streams: { mp4_1080: 'https://cdn.vk.com/sync.mp4' }
+  });
+  player.video.duration = 1000;
+  player.video.paused = false;
+
+  // Start playing from 10s -> watch to 55s (45s watched segment, triggers reportVideoStarted once)
+  player.video.currentTime = 10;
+  player.onTimeUpdate();
+  player.video.currentTime = 55;
+  player.onTimeUpdate();
+  assert.deepEqual(startedCalls, ['-123_456'], 'Must report viewing history start after >= 5s playback');
+
+  // Seek from 55s to 400s -> must close [10, 55] and NOT report 55..400 jump
+  player.commitSeekTo(400);
+  player.video.currentTime = 400;
+  player.video.dispatchEvent({ type: 'seeked' });
+  player.onTimeUpdate();
+  player.video.currentTime = 450;
+  player.onTimeUpdate();
+
+  player.close();
+  assert.equal(segmentCalls.length, 1);
+  assert.equal(segmentCalls[0].videoId, '-123_456');
+  assert.equal(segmentCalls[0].tc, 'tc_test_1');
+  assert.deepEqual(segmentCalls[0].segs, [
+    { start: 10, end: 55 },
+    { start: 400, end: 450 }
+  ]);
+});
+
+test('VideoPlayer - Shaka unconditionally disables ABR even when 4K is already active and relocks on adaptation', async () => {
+  const app = new MockApp();
+  let lastAbrCfg = null;
+  let selectedTrackId = null;
+  const shakaHandlers = {};
+  let activeTrackId = 10;
+
+  const track4k = { id: 10, height: 2160, width: 3840, bandwidth: 7300000, videoCodec: 'av01.0.12M', get active() { return activeTrackId === 10; } };
+  const track720 = { id: 4, height: 720, width: 1280, bandwidth: 1900000, videoCodec: 'av01.0.05M', get active() { return activeTrackId === 4; } };
+
+  class MockShakaPlayer {
+    static isBrowserSupported() { return true; }
+    constructor(video) { this.video = video; }
+    configure(cfg) {
+      if (cfg && cfg.abr !== undefined) {
+        lastAbrCfg = Object.assign(lastAbrCfg || {}, cfg.abr);
+      }
+    }
+    getNetworkingEngine() { return { registerRequestFilter() {} }; }
+    addEventListener(evt, fn) { shakaHandlers[evt] = fn; }
+    async load() {}
+    getVariantTracks() { return [track720, track4k]; }
+    selectVariantTrack(track) {
+      selectedTrackId = track.id;
+      activeTrackId = track.id;
+    }
+    destroy() {}
+  }
+
+  globalThis.shaka = { Player: MockShakaPlayer };
+  win.shaka = globalThis.shaka;
+
+  const player = new VideoPlayer(app);
+  try {
+    await player.loadAndPlay({
+      id: '-777_777',
+      title: 'AV1 4K Lock Test',
+      streams: {
+        dash_webm_av1: 'https://cdn.vk.com/av1_4k.mpd',
+        hls: 'https://cdn.vk.com/fallback.m3u8'
+      }
+    });
+    await new Promise(r => setTimeout(r, 20));
+
+    assert.equal(lastAbrCfg.enabled, false, 'Shaka ABR MUST be disabled unconditionally even when 4K was already active on load');
+    assert.equal(player.currentLevelIndex, 0);
+    assert.equal(player.qualityBadgeEl.textContent, '4K 2160p (AV1)');
+
+    // Simulate unexpected ABR downgrade -> adaptation handler must re-lock 4K
+    activeTrackId = 4;
+    shakaHandlers.adaptation();
+    assert.equal(selectedTrackId, 10, 'Adaptation away from locked 4K must re-select 4K track');
+    assert.equal(lastAbrCfg.enabled, false);
+  } finally {
+    player.close();
+    delete globalThis.shaka;
+    delete win.shaka;
+  }
+});
+
+test('VideoPlayer - HLS relocks 4K if hls.js error-controller flips autoLevelEnabled back to true', async () => {
+  const app = new MockApp();
+  const player = new VideoPlayer(app);
+  try {
+    player.loadAndPlay({
+      id: '-888_888',
+      title: 'HLS 4K Lock Test',
+      streams: { hls: 'https://cdn.vk.com/4k.m3u8' }
+    });
+
+    const mockLevels = [
+      { height: 720, width: 1280, bitrate: 2000000 },
+      { height: 1080, width: 1920, bitrate: 4500000 },
+      { height: 2160, width: 3840, bitrate: 8000000 },
+      { height: 2160, width: 3840, bitrate: 14000000 }
+    ];
+
+    player.hls.trigger('manifestParsed', { levels: mockLevels });
+    assert.equal(player.hls.currentLevel, 3, 'Should pick highest-bitrate 2160p level (index 3)');
+    assert.equal(player.hls.nextLevel, 3);
+    assert.equal(player.hls.loadLevel, 3);
+    assert.equal(player.qualityBadgeEl.textContent, '4K 2160p');
+
+    // Simulate hls.js ErrorController flipping autoLevelEnabled = true and switching down to 720p (index 0)
+    player.hls.autoLevelEnabled = true;
+    player.hls.currentLevel = -1;
+    player.hls.loadLevel = -1;
+    player.hls.trigger('levelSwitched', { level: 0 });
+
+    assert.equal(player.hls.currentLevel, 3, 'LEVEL_SWITCHED while 4K locked must restore currentLevel to 3');
+    assert.equal(player.hls.nextLevel, 3, 'LEVEL_SWITCHED while 4K locked must restore nextLevel to 3');
+    assert.equal(player.hls.loadLevel, 3, 'LEVEL_SWITCHED while 4K locked must restore loadLevel to 3');
+    assert.equal(player.qualityBadgeEl.textContent, '4K 2160p');
   } finally {
     player.close();
   }

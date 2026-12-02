@@ -26,6 +26,12 @@ class VideoPlayer {
     this.currentVideo = null;
     this.availableLevels = [];
     this.currentLevelIndex = -1;
+    this.lockedLevelIndex = -1;
+    this.preferredQualityHeight = 2160;
+    this._hlsRelockCount = 0;
+    this._lastHlsRelockMs = 0;
+    this._shakaRelockCount = 0;
+    this._shakaFailedForSession = false;
     this.isPlaying = false;
     this.osdTimeout = null;
     this.statsInterval = null;
@@ -69,6 +75,11 @@ class VideoPlayer {
     this.lastReturnFocusEl = null;
     this.pendingCloseTimer = null;
     this._lastProgressSaveMs = 0;
+    this.sponsorSegments = [];
+    this.skippedSponsorIds = new Set();
+    this._serverHistoryReported = false;
+    this._watchSegStart = null;
+    this._watchSegList = [];
 
     this.bindEvents();
   }
@@ -192,6 +203,7 @@ class VideoPlayer {
     const maxSeek = dur > 1 ? Math.max(0, dur - 0.5) : dur;
     const finalTarget = maxSeek > 0 ? Math.max(0, Math.min(maxSeek, Number(target) || 0)) : Math.max(0, Number(target) || 0);
 
+    this._closeWatchSegment(this.video ? (this.video.currentTime || 0) : 0);
     this.isSeeking = true;
     this.seekStreak = 0;
     this.lastSeekTime = 0;
@@ -307,11 +319,22 @@ class VideoPlayer {
       const resumeAt = Math.floor(this.video.currentTime || this.pendingResumeTime || 0);
       console.warn(`[Player] Stall watchdog triggered (attempt ${this.stallRecoveryAttempts}) at ${resumeAt}s`);
 
-      // If Shaka DASH (AV1/VP9) stalled after seek/resume, fall back cleanly to HLS at the same timestamp
-      if (this.shakaPlayer && this.currentVideo.streams && this.currentVideo.streams.hls && window.Hls && Hls.isSupported()) {
-        this.app.showToast('Переключение на стабильный HLS поток...');
-        this.playHls(this.currentVideo.streams.hls, this.currentVideo.isLive, resumeAt);
-        return;
+      // If Shaka DASH (AV1/VP9) stalled briefly, retry streaming once before falling back to HLS
+      if (this.shakaPlayer) {
+        if (this.stallRecoveryAttempts === 1 && typeof this.shakaPlayer.retryStreaming === 'function') {
+          try {
+            this.shakaPlayer.retryStreaming();
+          } catch (e) {}
+          this.scheduleStallWatchdog();
+          return;
+        }
+        if (this.currentVideo.streams && this.currentVideo.streams.hls && window.Hls && Hls.isSupported()) {
+          this._shakaFailedForSession = true;
+          this.app.showToast('Переключение на стабильный HLS поток...');
+          const targetH = this.preferredQualityHeight !== undefined ? this.preferredQualityHeight : 2160;
+          this.playHls(this.currentVideo.streams.hls, this.currentVideo.isLive, resumeAt, targetH);
+          return;
+        }
       }
 
       if (this.hls) {
@@ -345,12 +368,20 @@ class VideoPlayer {
       if (sessionId !== this.playbackSessionId || !this.currentVideo) return;
       this.currentVideo = freshDetails;
       const streams = freshDetails.streams || {};
-      if (streams.hls && window.Hls && Hls.isSupported()) {
-        this.playHls(streams.hls, freshDetails.isLive, targetTime);
+      const targetH = this.preferredQualityHeight !== undefined ? this.preferredQualityHeight : 2160;
+      const dashUrl = streams.dash_webm_av1 || streams.dash_webm;
+      if (!this._shakaFailedForSession && dashUrl && window.shaka && shaka.Player.isBrowserSupported()) {
+        this.playShaka(dashUrl, targetH, targetTime);
+      } else if (streams.hls && window.Hls && Hls.isSupported()) {
+        this.playHls(streams.hls, freshDetails.isLive, targetTime, targetH);
       } else {
         const direct = streams.mp4_2160 || streams.mp4_1440 || streams.mp4_1080 || streams.mp4_720 || streams.mp4_480 || streams.mp4_360;
         if (direct) {
-          this.playDirect(direct, freshDetails.maxQuality || 'Auto', targetTime);
+          const directLabel = streams.mp4_2160 ? '4K 2160p'
+            : streams.mp4_1440 ? '2K 1440p'
+            : streams.mp4_1080 ? '1080p FHD'
+            : (freshDetails.maxQuality || '720p HD');
+          this.playDirect(direct, directLabel, targetTime);
         }
       }
     } catch (e) {
@@ -367,8 +398,14 @@ class VideoPlayer {
       this.scheduleStallWatchdog();
     });
     this.video.addEventListener('loadedmetadata', () => {
+      const dur = this.getDuration();
+      if (this.currentVideo && !this.currentVideo.isLive && this.currentVideo.description && dur > 0) {
+        if (!this.sponsorSegments || this.sponsorSegments.length === 0) {
+          this.sponsorSegments = this.parseSponsorSegments(this.currentVideo.description, dur);
+        }
+        this.renderSponsorMarkers();
+      }
       if (this.pendingResumeTime > 0) {
-        const dur = this.getDuration();
         if (dur > 0 && this.pendingResumeTime >= dur - 10) {
           this.pendingResumeTime = 0;
           return;
@@ -386,6 +423,9 @@ class VideoPlayer {
       this.stallRecoveryAttempts = 0;
       if (this.pendingResumeTime > 0 && Math.abs((this.video.currentTime || 0) - this.pendingResumeTime) <= 10) {
         this.pendingResumeTime = 0;
+      }
+      if (this.currentVideo && !this.currentVideo.isLive && this.pendingResumeTime === 0 && this._watchSegStart === null) {
+        this._watchSegStart = Math.max(0, Math.floor(this.video.currentTime || 0));
       }
     });
     this.video.addEventListener('canplay', () => {
@@ -405,6 +445,7 @@ class VideoPlayer {
     });
     this.video.addEventListener('pause', () => {
       this.clearStallWatchdog();
+      this._flushServerWatchSegments(this.video ? this.video.currentTime : 0);
     });
     this.video.addEventListener('seeked', () => {
       if (!this.seekCommitTimer) {
@@ -449,11 +490,25 @@ class VideoPlayer {
     this.pendingResumeTime = 0;
     this.networkRetryCount = 0;
     this.stallRecoveryAttempts = 0;
+    this.preferredQualityHeight = 2160;
+    this.lockedLevelIndex = -1;
+    this._hlsRelockCount = 0;
+    this._lastHlsRelockMs = 0;
+    this._shakaRelockCount = 0;
+    this._shakaFailedForSession = false;
     this.dropToastShown = false;
     this.lastProgressTime = 0;
     this._lastProgressSaveMs = 0;
+    this._serverHistoryReported = false;
+    this._watchSegStart = null;
+    this._watchSegList = [];
 
     this.currentVideo = videoData;
+    this.skippedSponsorIds = new Set();
+    this.sponsorSegments = (!videoData.isLive)
+      ? this.parseSponsorSegments(videoData.description, videoData.duration)
+      : [];
+    this.renderSponsorMarkers();
 
     // Remember the exact focused card/button in #main-content to restore scroll & focus on player close
     this.lastReturnFocusEl = null;
@@ -486,7 +541,14 @@ class VideoPlayer {
     const rawAuthor = videoData.author ? String(videoData.author).trim() : '';
     const isNumericAuthor = /^-?\d+$/.test(rawAuthor);
     this.channelEl.textContent = (rawAuthor && !isNumericAuthor) ? rawAuthor : 'VK Видео';
+    if (this.progressBar) this.progressBar.style.width = '0%';
+    if (this.bufferedBar) this.bufferedBar.style.width = '0%';
+    if (this.thumb) this.thumb.style.left = '0%';
+    if (this.timeCurrentEl) this.timeCurrentEl.textContent = videoData.isLive ? '🔴 LIVE' : '0:00';
+    if (this.timeTotalEl) this.timeTotalEl.textContent = videoData.isLive ? 'В ЭФИРЕ' : '0:00';
     if (this.timeRemainingEl) this.timeRemainingEl.textContent = '';
+    this._updateLiveControlsState(Boolean(videoData.isLive));
+    this._updateSpeedButtonLabel(1.0);
     this.qualityBadgeEl.textContent = 'Определение...';
     this.showBuffering(true);
 
@@ -511,7 +573,7 @@ class VideoPlayer {
     if ((av1Url || vp9Url) && window.shaka && shaka.Player.isBrowserSupported()) {
       this.playShaka(av1Url || vp9Url, 2160);
     } else if (hlsUrl && window.Hls && Hls.isSupported()) {
-      this.playHls(hlsUrl, videoData.isLive);
+      this.playHls(hlsUrl, videoData.isLive, null, 2160);
     } else if (direct4K) {
       this.playDirect(direct4K, '4K 2160p');
     } else if (direct1440) {
@@ -558,8 +620,18 @@ class VideoPlayer {
     try {
       this.shakaPlayer = new shaka.Player(this.video);
 
+      const lockQuality = preferredHeight !== -1;
+
       // Safe buffer & retry configuration for LG OLED C1 (avoid bufferBehind: 0 which evicts seeked GOPs!)
+      // Start with high bandwidth estimate and ignore navigator.connection.downlink (10Mbps cap on webOS)
+      // so initial segments load immediately at 4K before ABR is disabled.
       this.shakaPlayer.configure({
+        abr: {
+          enabled: true,
+          defaultBandwidthEstimate: 100000000,
+          useNetworkInformation: false
+        },
+        preferredVideoCodecs: ['av01', 'vp09', 'vp9'],
         streaming: {
           bufferingGoal: 12,
           rebufferingGoal: 2,
@@ -581,10 +653,35 @@ class VideoPlayer {
         if (sessionId !== this.playbackSessionId) return;
         const err = event && event.detail ? event.detail : event;
         console.warn('[Player] Shaka async error:', err);
+        this._shakaFailedForSession = true;
         const resumeAt = Math.floor(this.video.currentTime || this.pendingResumeTime || resumeTime || 0);
         if (this.currentVideo && this.currentVideo.streams && this.currentVideo.streams.hls && window.Hls && Hls.isSupported()) {
           this.app.showToast('Переключение на HLS поток...');
-          this.playHls(this.currentVideo.streams.hls, isLive, resumeAt);
+          const targetH = this.preferredQualityHeight !== undefined ? this.preferredQualityHeight : 2160;
+          this.playHls(this.currentVideo.streams.hls, isLive, resumeAt, targetH);
+        }
+      });
+
+      // Guard against any unexpected adaptation away from locked resolution
+      this.shakaPlayer.addEventListener('adaptation', () => {
+        if (sessionId !== this.playbackSessionId || !this.shakaPlayer) return;
+        const activeTracks = typeof this.shakaPlayer.getVariantTracks === 'function'
+          ? this.shakaPlayer.getVariantTracks().filter(t => t.active && t.height)
+          : [];
+        const active = activeTracks[0];
+        if (this.lockedLevelIndex === -1) {
+          if (active && this.qualityBadgeEl) {
+            this.qualityBadgeEl.textContent = active.height >= 2160 ? 'Авто (4K)' : `Авто (${active.height}p)`;
+          }
+          return;
+        }
+        const lockedLvl = this.availableLevels[this.lockedLevelIndex];
+        if (lockedLvl && lockedLvl.shakaTrack && (!active || active.id !== lockedLvl.shakaTrack.id) && this._shakaRelockCount < 6) {
+          this._shakaRelockCount++;
+          try {
+            this.shakaPlayer.configure({ abr: { enabled: false } });
+            this.shakaPlayer.selectVariantTrack(lockedLvl.shakaTrack, false);
+          } catch (e) {}
         }
       });
 
@@ -600,12 +697,20 @@ class VideoPlayer {
       await this.shakaPlayer.load(manifestUrl, resumeTime > 0 ? resumeTime : null);
       if (sessionId !== this.playbackSessionId || !this.shakaPlayer) return;
 
-      // Extract unique resolution tracks for quality modal (deduplicate audio pairings)
+      // Extract unique resolution tracks for quality modal (prefer AV1 codec, then higher bandwidth)
       const rawTracks = this.shakaPlayer.getVariantTracks();
       const heightMap = new Map();
+      const isAv1Codec = (c) => typeof c === 'string' && c.toLowerCase().includes('av01');
       rawTracks.filter(t => t.videoCodec && t.height).forEach(t => {
-        if (!heightMap.has(t.height) || (t.bandwidth && t.bandwidth > heightMap.get(t.height).bandwidth)) {
+        const existing = heightMap.get(t.height);
+        if (!existing) {
           heightMap.set(t.height, t);
+        } else {
+          const tAv1 = isAv1Codec(t.videoCodec);
+          const eAv1 = isAv1Codec(existing.videoCodec);
+          if ((tAv1 && !eAv1) || (tAv1 === eAv1 && (t.bandwidth || 0) > (existing.bandwidth || 0))) {
+            heightMap.set(t.height, t);
+          }
         }
       });
 
@@ -617,20 +722,33 @@ class VideoPlayer {
         shakaTrack: t
       })).sort((a, b) => b.height - a.height);
 
-      // Select target quality (4K AV1 by default) without clearing buffer if already active
-      let targetIndex = this.availableLevels.findIndex(t => t.height === preferredHeight);
-      if (targetIndex === -1) targetIndex = this.availableLevels.findIndex(t => t.height >= 2160);
-      if (targetIndex === -1) targetIndex = 0;
+      if (!lockQuality) {
+        this.shakaPlayer.configure({ abr: { enabled: true } });
+        this.currentLevelIndex = -1;
+        this.lockedLevelIndex = -1;
+        this.preferredQualityHeight = -1;
+        const activeTrack = rawTracks.find(t => t.active && t.height) || this.availableLevels[0] || null;
+        const hLabel = activeTrack && activeTrack.height ? (activeTrack.height >= 2160 ? '4K' : `${activeTrack.height}p`) : '';
+        this.qualityBadgeEl.textContent = hLabel ? `Авто (${hLabel})` : 'Auto';
+      } else {
+        // Select target quality (4K AV1 by default) and UNCONDITIONALLY disable ABR
+        // even when Shaka already picked 4K during load(), so it never downgrades later.
+        let targetIndex = this.availableLevels.findIndex(t => t.height === preferredHeight);
+        if (targetIndex === -1) targetIndex = this.availableLevels.findIndex(t => t.height >= 2160);
+        if (targetIndex === -1) targetIndex = 0;
 
-      const targetLvl = this.availableLevels[targetIndex];
-      if (targetLvl && targetLvl.shakaTrack) {
-        if (!targetLvl.shakaTrack.active) {
-          this.shakaPlayer.configure({ abr: { enabled: false } });
-          this.shakaPlayer.selectVariantTrack(targetLvl.shakaTrack, true);
+        this.shakaPlayer.configure({ abr: { enabled: false } });
+        const targetLvl = this.availableLevels[targetIndex];
+        if (targetLvl && targetLvl.shakaTrack) {
+          if (!targetLvl.shakaTrack.active) {
+            this.shakaPlayer.selectVariantTrack(targetLvl.shakaTrack, true);
+          }
+          this.currentLevelIndex = targetIndex;
+          this.lockedLevelIndex = targetIndex;
+          this.preferredQualityHeight = targetLvl.height;
+          const label = targetLvl.height >= 2160 ? '4K 2160p (AV1)' : `${targetLvl.height}p (AV1)`;
+          this.qualityBadgeEl.textContent = label;
         }
-        this.currentLevelIndex = targetIndex;
-        const label = targetLvl.height >= 2160 ? '4K 2160p (AV1)' : `${targetLvl.height}p (AV1)`;
-        this.qualityBadgeEl.textContent = label;
       }
 
       if (resumeTime > 0) {
@@ -650,9 +768,11 @@ class VideoPlayer {
     } catch (err) {
       if (sessionId !== this.playbackSessionId) return;
       console.warn('[Player] Shaka load failed, falling back to HLS:', err);
+      this._shakaFailedForSession = true;
       if (this.currentVideo && this.currentVideo.streams && this.currentVideo.streams.hls) {
         this.app.showToast('Переключение на HLS поток...');
-        this.playHls(this.currentVideo.streams.hls, isLive, resumeTime);
+        const targetH = this.preferredQualityHeight !== undefined ? this.preferredQualityHeight : 2160;
+        this.playHls(this.currentVideo.streams.hls, isLive, resumeTime, targetH);
       }
     }
   }
@@ -685,7 +805,7 @@ class VideoPlayer {
     });
   }
 
-  playHls(url, isLive = false, resumeOverride = null) {
+  playHls(url, isLive = false, resumeOverride = null, preferredHeight = 2160) {
     this.cleanupEngines();
     const sessionId = this.playbackSessionId;
     const vidId = this.currentVideo ? this.currentVideo.id : null;
@@ -725,28 +845,57 @@ class VideoPlayer {
       this.availableLevels = data.levels || [];
       console.log(`[Player] HLS Levels found: ${this.availableLevels.length}`);
 
-      // MANDATORY REQUIREMENT: Default to the MAXIMUM resolution available up to 4K
-      let highestIndex = -1;
-      let maxHeight = 0;
-
-      for (let i = 0; i < this.availableLevels.length; i++) {
-        const lvl = this.availableLevels[i];
-        if (lvl.height > maxHeight) {
-          maxHeight = lvl.height;
-          highestIndex = i;
-        }
-      }
-
-      if (highestIndex !== -1) {
-        // Set start level BEFORE playback starts to avoid decode restart stall
-        this.hls.startLevel = highestIndex;
-        this.hls.currentLevel = highestIndex;
-        this.currentLevelIndex = highestIndex;
-        const highestLvl = this.availableLevels[highestIndex];
-        const label = highestLvl.height >= 2160 ? '4K 2160p' : `${highestLvl.height}p`;
-        this.qualityBadgeEl.textContent = label;
+      // MANDATORY REQUIREMENT: Default to the MAXIMUM resolution available up to 4K (unless Auto -1 was chosen)
+      if (preferredHeight === -1) {
+        this.hls.startLevel = -1;
+        this.hls.currentLevel = -1;
+        this.hls.nextLevel = -1;
+        this.hls.loadLevel = -1;
+        this.currentLevelIndex = -1;
+        this.lockedLevelIndex = -1;
+        this.preferredQualityHeight = -1;
+        this.qualityBadgeEl.textContent = 'Auto';
       } else {
-        this.qualityBadgeEl.textContent = 'Auto HD';
+        let targetIndex = -1;
+        let exactBestBitrate = -1;
+        let highestIndex = -1;
+        let maxHeight = 0;
+        let maxBitrate = -1;
+
+        for (let i = 0; i < this.availableLevels.length; i++) {
+          const lvl = this.availableLevels[i];
+          const h = lvl.height || 0;
+          const bw = lvl.bitrate || 0;
+          if (preferredHeight > 0 && h === preferredHeight && bw > exactBestBitrate) {
+            exactBestBitrate = bw;
+            targetIndex = i;
+          }
+          if (h > maxHeight || (h === maxHeight && bw > maxBitrate)) {
+            maxHeight = h;
+            maxBitrate = bw;
+            highestIndex = i;
+          }
+        }
+        if (targetIndex === -1) targetIndex = highestIndex;
+        if (targetIndex === -1 && this.availableLevels.length > 0) {
+          targetIndex = this.availableLevels.length - 1;
+        }
+
+        if (targetIndex !== -1) {
+          // Lock start/current/next/load level BEFORE playback starts to hold 4K steadily
+          this.hls.startLevel = targetIndex;
+          this.hls.currentLevel = targetIndex;
+          this.hls.nextLevel = targetIndex;
+          this.hls.loadLevel = targetIndex;
+          this.currentLevelIndex = targetIndex;
+          this.lockedLevelIndex = targetIndex;
+          const chosenLvl = this.availableLevels[targetIndex];
+          if (chosenLvl && chosenLvl.height) this.preferredQualityHeight = chosenLvl.height;
+          const label = chosenLvl.height >= 2160 ? '4K 2160p' : (chosenLvl.height ? `${chosenLvl.height}p` : 'MAX');
+          this.qualityBadgeEl.textContent = label;
+        } else {
+          this.qualityBadgeEl.textContent = 'Auto HD';
+        }
       }
 
       if (resumeTime > 0) {
@@ -776,9 +925,36 @@ class VideoPlayer {
     });
 
     this.hls.on(Hls.Events.LEVEL_SWITCHED, (event, data) => {
+      if (sessionId !== this.playbackSessionId || !this.hls) return;
       const lvl = this.availableLevels[data.level];
-      if (lvl) {
-        const label = lvl.height >= 2160 ? '4K 2160p' : `${lvl.height}p`;
+      if (this.lockedLevelIndex === -1) {
+        if (lvl && this.qualityBadgeEl) {
+          const hLabel = lvl.height >= 2160 ? '4K' : (lvl.height ? `${lvl.height}p` : '');
+          this.qualityBadgeEl.textContent = hLabel ? `Авто (${hLabel})` : 'Auto';
+        }
+        return;
+      }
+      // hls.js error-controller resets loadLevel = -1 (Auto) on transient errors; restore the locked 4K level
+      if (data.level !== this.lockedLevelIndex) {
+        const now = Date.now();
+        if (now - (this._lastHlsRelockMs || 0) > 30000) {
+          this._hlsRelockCount = 0;
+        }
+        if (this.hls.autoLevelEnabled && this._hlsRelockCount < 4) {
+          this._hlsRelockCount++;
+          this._lastHlsRelockMs = now;
+          this.hls.currentLevel = this.lockedLevelIndex;
+          this.hls.nextLevel = this.lockedLevelIndex;
+          this.hls.loadLevel = this.lockedLevelIndex;
+          const lockedLvl = this.availableLevels[this.lockedLevelIndex];
+          if (lockedLvl && this.qualityBadgeEl) {
+            this.qualityBadgeEl.textContent = lockedLvl.height >= 2160 ? '4K 2160p' : (lockedLvl.height ? `${lockedLvl.height}p` : 'MAX');
+          }
+          return;
+        }
+      }
+      if (lvl && this.qualityBadgeEl) {
+        const label = lvl.height >= 2160 ? '4K 2160p' : (lvl.height ? `${lvl.height}p` : 'MAX');
         this.qualityBadgeEl.textContent = label;
       }
     });
@@ -875,6 +1051,44 @@ class VideoPlayer {
     }
   }
 
+  _closeWatchSegment(posSec) {
+    if (this._watchSegStart === null || this._watchSegStart === undefined) return;
+    const endSec = Math.max(0, Math.floor(Number(posSec) || 0));
+    const startSec = Math.max(0, Math.floor(Number(this._watchSegStart) || 0));
+    this._watchSegStart = null;
+    if (endSec > startSec) {
+      if (!Array.isArray(this._watchSegList)) this._watchSegList = [];
+      const prev = this._watchSegList[this._watchSegList.length - 1];
+      if (prev && startSec <= prev.end + 2 && endSec >= prev.end) {
+        prev.end = endSec;
+      } else {
+        this._watchSegList.push({ start: startSec, end: endSec });
+      }
+    }
+  }
+
+  _flushServerWatchSegments(posSec) {
+    if (!this.currentVideo || this.currentVideo.isLive) return;
+    this._closeWatchSegment(posSec);
+    if (!Array.isArray(this._watchSegList) || this._watchSegList.length === 0) return;
+
+    const sendable = [];
+    const remaining = [];
+    for (const seg of this._watchSegList) {
+      if (seg.end - seg.start >= 30) sendable.push(seg);
+      else remaining.push(seg);
+    }
+    this._watchSegList = remaining;
+
+    if (sendable.length > 0 && this.app && this.app.api && typeof this.app.api.reportWatchSegments === 'function') {
+      this.app.api.reportWatchSegments(
+        this.currentVideo.id,
+        sendable,
+        this.currentVideo.trackCode || ''
+      );
+    }
+  }
+
   _flushWatchProgress() {
     if (!this.currentVideo || !this.video || (this.currentVideo && this.currentVideo.isLive)) return;
     if (this.pendingResumeTime > 0) return;
@@ -925,14 +1139,50 @@ class VideoPlayer {
     this.seekAccelerated(seconds > 0 ? 1 : -1);
   }
 
+  _updateSpeedButtonLabel(speed) {
+    const speedBtn = typeof document !== 'undefined' ? document.getElementById('btn-speed') : null;
+    if (!speedBtn || typeof speedBtn.querySelector !== 'function') return;
+    const labelSpan = speedBtn.querySelector('span');
+    if (labelSpan) {
+      labelSpan.textContent = (speed && Math.abs(speed - 1.0) > 0.01) ? `Скорость · ${speed}x` : 'Скорость';
+    }
+  }
+
+  _updateLiveControlsState(isLive) {
+    if (typeof document === 'undefined') return;
+    const toggleVis = (id, show) => {
+      const el = document.getElementById(id);
+      if (el && el.style) el.style.display = show ? '' : 'none';
+    };
+    toggleVis('btn-rewind', !isLive);
+    toggleVis('btn-forward', !isLive);
+    toggleVis('btn-speed', !isLive);
+    const track = document.getElementById('progress-track');
+    if (track && track.classList) {
+      if (isLive) track.classList.remove('focusable');
+      else track.classList.add('focusable');
+    }
+  }
+
   setSpeed(speed) {
     this.video.playbackRate = speed;
+    this._updateSpeedButtonLabel(speed);
     this.app.showToast(`Скорость: ${speed}x`);
     this.wakeOSD();
   }
 
   setQuality(levelIndex) {
     this.currentLevelIndex = levelIndex;
+    this.lockedLevelIndex = levelIndex;
+    this._hlsRelockCount = 0;
+    this._shakaRelockCount = 0;
+    if (levelIndex === -1) {
+      this.preferredQualityHeight = -1;
+    } else {
+      const chosen = this.availableLevels[levelIndex];
+      if (chosen && chosen.height) this.preferredQualityHeight = chosen.height;
+    }
+
     if (this.shakaPlayer) {
       if (levelIndex === -1) {
         this.shakaPlayer.configure({ abr: { enabled: true } });
@@ -951,12 +1201,14 @@ class VideoPlayer {
       }
     } else if (this.hls) {
       this.hls.currentLevel = levelIndex;
+      this.hls.nextLevel = levelIndex;
+      this.hls.loadLevel = levelIndex;
       if (levelIndex === -1) {
         this.qualityBadgeEl.textContent = 'Auto';
         this.app.showToast('Качество: Авто');
       } else {
         const lvl = this.availableLevels[levelIndex];
-        const label = lvl.height >= 2160 ? '4K 2160p' : `${lvl.height}p`;
+        const label = lvl.height >= 2160 ? '4K 2160p' : (lvl.height ? `${lvl.height}p` : 'MAX');
         this.qualityBadgeEl.textContent = label;
         this.app.showToast(`Качество: ${label}`);
       }
@@ -1024,14 +1276,198 @@ class VideoPlayer {
       }
     }
 
-    // Periodically save watch progress for resume (throttled to every 5s to avoid main-thread JSON/storage stutters)
+    // Periodically save watch progress & sync playback to VK Server
     if (this.currentVideo && cur > 5 && dur > 10) {
+      if (this._watchSegStart === null && !this.video.paused) {
+        this._watchSegStart = Math.max(0, Math.floor(cur));
+      }
+      if (!this._serverHistoryReported && this._watchSegStart !== null && (cur - this._watchSegStart >= 5 || cur >= 10)) {
+        this._serverHistoryReported = true;
+        if (this.app && this.app.api && typeof this.app.api.reportVideoStarted === 'function') {
+          this.app.api.reportVideoStarted(this.currentVideo.id);
+        }
+      }
       const nowMs = Date.now();
       if (!this._lastProgressSaveMs || (nowMs - this._lastProgressSaveMs >= 5000)) {
         this._lastProgressSaveMs = nowMs;
         this.app.saveWatchProgress(this.currentVideo.id, cur, dur);
       }
     }
+
+    // Automatically skip sponsor/ad integrations parsed from description timecodes
+    if (this.pendingResumeTime === 0 && this.sponsorSegments && this.sponsorSegments.length > 0) {
+      this.checkSponsorAutoSkip(cur, dur);
+    }
+  }
+
+  /**
+   * Parse timecodes / chapters from VK video description and detect ad integration intervals
+   */
+  parseSponsorSegments(description, totalDuration = 0) {
+    if (!description || typeof description !== 'string') return [];
+
+    const lines = description.split(/\r?\n/);
+    const chapters = [];
+    const sponsorBrandHints = new Set();
+
+    const toSeconds = (tsStr) => {
+      const parts = tsStr.split(':').map(n => parseInt(n, 10));
+      if (parts.some(isNaN)) return -1;
+      if (parts.length === 2) {
+        const [m, s] = parts;
+        if (s >= 60 || m < 0 || s < 0) return -1;
+        return m * 60 + s;
+      }
+      if (parts.length === 3) {
+        const [h, m, s] = parts;
+        if (m >= 60 || s >= 60 || h < 0 || m < 0 || s < 0) return -1;
+        return h * 3600 + m * 60 + s;
+      }
+      return -1;
+    };
+
+    // Pass 1: Extract explicit capitalized/quoted brand hints near "erid:" / "Реклама." blocks
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (/\berid\s*:/i.test(line) || /^реклама(?=$|[\s.,:])/i.test(line)) {
+        const contextChunk = [lines[i - 1] || '', line].join(' ');
+        const cleanTokens = contextChunk
+          .replace(/https?:\/\/\S+/gi, ' ')
+          .replace(/\berid\s*:\s*\S+/gi, ' ')
+          .match(/[A-ZА-ЯЁ][A-Za-zА-Яа-яЁё0-9\-]{3,}/g) || [];
+        const stopTokens = new Set(['реклама', 'рекламодатель', 'продавец', 'место', 'регистрации', 'москва', 'россия', 'подробнее', 'узнать', 'заказать', 'программа', 'социальная', 'приоритеты', 'область', 'город', 'улица', 'ленинградская', 'россии']);
+        for (const tok of cleanTokens) {
+          const low = tok.toLowerCase();
+          if (!stopTokens.has(low) && !/^\d+$/.test(low) && low.length >= 4) {
+            sponsorBrandHints.add(low);
+          }
+        }
+      }
+    }
+
+    // Pass 2: Extract structured chapter timecodes
+    const leadingTsRe = /^\s*[\[\(]?((?:\d{1,2}:)?\d{1,2}:\d{2})[\]\)]?(?:[\s\-–—:.|•]+(.*))?$/;
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      // Ignore event schedule lines with calendar dates (e.g. "20.12.2026 | 19:00 | КЗ Москва")
+      if (/\b\d{1,2}\.\d{2}\.\d{4}\b/.test(line)) continue;
+
+      const m = line.match(leadingTsRe);
+      if (!m) continue;
+      const sec = toSeconds(m[1]);
+      if (sec < 0) continue;
+      const label = (m[2] || '').trim();
+      if (!label) continue;
+
+      // Avoid duplicates or out-of-order noise
+      if (chapters.length === 0 || sec > chapters[chapters.length - 1].start) {
+        chapters.push({ start: sec, label });
+      }
+    }
+
+    // Require at least 2 structured chapters so standalone numbers aren't misread
+    if (chapters.length < 2) return [];
+
+    const dur = Number(totalDuration) > 0 ? Number(totalDuration) : (chapters[chapters.length - 1].start + 120);
+    // Avoid generic words like "партнёрство" (topic in tech/news); match explicit ad/promo/self-promo markers cleanly
+    const directAdRegex = /(реклам|интеграц|спонсор\w*|партн[её]р(?:ский|ная|ы)?\s+(?:выпуск|блок|интеграц|материал|рубрик)|промокод|\berid\b|подписк[ау]\s+на\s+|наш\s+(?:мерч|магазин)|при\s+поддержке|спецпроект|\bsponsor\w*|\bad\b|\bpromo\b)/i;
+
+    const rawAdSegments = [];
+    for (let i = 0; i < chapters.length; i++) {
+      const ch = chapters[i];
+      const nextStart = (i + 1 < chapters.length) ? chapters[i + 1].start : dur;
+      let end = Math.min(nextStart, dur);
+      const segLen = end - ch.start;
+
+      // Safety bounds: genuine ad integrations last between 8s and 420s (7 min)
+      if (segLen < 8 || segLen > 420) continue;
+      if (dur > 10 && end >= dur - 1.5) {
+        end = Math.max(ch.start, dur - 1);
+      }
+
+      let isAd = directAdRegex.test(ch.label);
+      if (!isAd && sponsorBrandHints.size > 0 && chapters.length >= 3) {
+        const labelLow = ch.label.toLowerCase();
+        // Match explicit sponsor brand mention if chapter isn't huge
+        if (segLen <= 240) {
+          for (const brand of sponsorBrandHints) {
+            if (brand.length >= 5 && labelLow.includes(brand)) {
+              isAd = true;
+              break;
+            }
+          }
+        }
+      }
+
+      if (isAd && end > ch.start + 6) {
+        rawAdSegments.push({
+          id: `${ch.start}_${end}`,
+          start: ch.start,
+          end: end,
+          label: ch.label
+        });
+      }
+    }
+
+    // Merge contiguous ad segments
+    const merged = [];
+    for (const seg of rawAdSegments) {
+      const prev = merged[merged.length - 1];
+      if (prev && seg.start - prev.end <= 2) {
+        prev.end = seg.end;
+        prev.id = `${prev.start}_${prev.end}`;
+      } else {
+        merged.push({ ...seg });
+      }
+    }
+    return merged;
+  }
+
+  renderSponsorMarkers() {
+    const track = document.getElementById('progress-track');
+    if (!track) return;
+    if (typeof track.querySelectorAll === 'function') {
+      track.querySelectorAll('.progress-sponsor-marker').forEach(el => el.remove && el.remove());
+    }
+    const dur = this.getDuration();
+    if (!dur || dur <= 0 || !this.sponsorSegments || this.sponsorSegments.length === 0) return;
+    for (const seg of this.sponsorSegments) {
+      const marker = document.createElement('div');
+      marker.className = 'progress-sponsor-marker';
+      const leftPct = Math.max(0, Math.min(100, (seg.start / dur) * 100));
+      const widthPct = Math.max(0.5, Math.min(100 - leftPct, ((seg.end - seg.start) / dur) * 100));
+      marker.style.left = `${leftPct}%`;
+      marker.style.width = `${widthPct}%`;
+      track.appendChild(marker);
+    }
+  }
+
+  checkSponsorAutoSkip(curTime, totalDuration = 0) {
+    if (!this.video || !this.sponsorSegments || this.sponsorSegments.length === 0) return false;
+    const dur = totalDuration || this.getDuration() || 0;
+    for (const seg of this.sponsorSegments) {
+      if (this.skippedSponsorIds && this.skippedSponsorIds.has(seg.id)) continue;
+      if (curTime >= seg.start && curTime < seg.end - 1.5) {
+        if (this.skippedSponsorIds) this.skippedSponsorIds.add(seg.id);
+        this._closeWatchSegment(curTime);
+        const target = dur > 1 ? Math.max(0, Math.min(dur - 0.5, seg.end)) : seg.end;
+        this.lastProgressTime = target;
+        try {
+          this.video.currentTime = target;
+          if (this.hls && typeof this.hls.startLoad === 'function' && !this._isTimeBuffered(target)) {
+            this.hls.startLoad(target);
+          }
+        } catch (e) {}
+        if (dur > 0) this._updateSeekPreviewUI(target, dur);
+        const skippedSec = Math.max(1, Math.round(seg.end - seg.start));
+        if (this.app && typeof this.app.showToast === 'function') {
+          this.app.showToast(`⏭ Пропущена интеграция (${this.formatTime(skippedSec)})`);
+        }
+        return true;
+      }
+    }
+    return false;
   }
 
   showBuffering(show) {
@@ -1040,6 +1476,7 @@ class VideoPlayer {
 
   onEnded() {
     this.clearStallWatchdog();
+    this.pendingResumeTime = 0;
     this._flushWatchProgress();
     this.isPlaying = false;
     this.updatePlayBtn();
@@ -1093,6 +1530,7 @@ class VideoPlayer {
   close() {
     this.playbackSessionId++;
     this._flushWatchProgress();
+    this._flushServerWatchSegments(this.video ? (this.video.currentTime || 0) : 0);
     const closedVideoId = this.currentVideo ? this.currentVideo.id : null;
     this.stopPowerKeepAlive();
     clearTimeout(this.pendingCloseTimer);
@@ -1123,6 +1561,9 @@ class VideoPlayer {
 
     this.isPlaying = false;
     this.currentVideo = null;
+    this.sponsorSegments = [];
+    this.skippedSponsorIds = new Set();
+    this.renderSponsorMarkers();
 
     if (closedVideoId && this.app && typeof this.app.refreshCardProgress === 'function') {
       this.app.refreshCardProgress(closedVideoId);

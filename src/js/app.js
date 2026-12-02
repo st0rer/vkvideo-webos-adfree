@@ -39,8 +39,9 @@ class VKVideoApp {
     this.initLifecycle();
     this.initKeyboard();
     this.updateUserCard();
-    this.verifyUserAuth();
     this.loadSection('home');
+    // Delay non-critical profile token check so Home gets 100% of initial socket capacity
+    setTimeout(() => this.verifyUserAuth(), 900);
   }
 
   initAccounts() {
@@ -301,8 +302,9 @@ class VKVideoApp {
       closeBtn.onclick = () => this.closeAllModals();
     }
 
-    const firstFocus = modal.querySelector('.focusable');
-    if (firstFocus) this.nav.setFocus(firstFocus);
+    // Prefer switching/adding profile over defaulting focus onto destructive Delete/Logout button
+    const safeFocus = modal.querySelector('[data-action="switch"].focusable') || addBtn || closeBtn || modal.querySelector('.focusable');
+    if (safeFocus) this.nav.setFocus(safeFocus);
   }
 
   renderProfilesList() {
@@ -590,6 +592,7 @@ class VKVideoApp {
   }
 
   async renderHome() {
+    const homeSeq = (this._homeRenderSeq = (this._homeRenderSeq || 0) + 1);
     this.homeFeedOffset = 96;
     this.isLoadingMoreHome = false;
     this.hasMoreHomeVideos = true;
@@ -608,10 +611,11 @@ class VKVideoApp {
       } catch (e) {}
     }
 
+    const safeUser = this.escapeHtml(userName);
     content.innerHTML = `
       <div class="section-header">
         <div class="section-title">
-          <span>${isAuth ? (userName ? `Для вас, ${userName}` : 'Для вас') : 'Тренды и рекомендации'}</span>
+          <span>${isAuth ? (safeUser ? `Для вас, ${safeUser}` : 'Для вас') : 'Тренды и рекомендации'}</span>
           <span class="badge-4k">4K UHD</span>
           <span class="badge-adfree">БЕЗ РЕКЛАМЫ</span>
         </div>
@@ -670,6 +674,7 @@ class VKVideoApp {
         } else {
           freshVideos = await this.api.getTrending(48);
         }
+        if (homeSeq !== this._homeRenderSeq) return;
 
         if (freshVideos && freshVideos.length > 0) {
           // Sync cross-device watch progress (from phone/PC/other VK Video apps) into local progress map
@@ -720,7 +725,17 @@ class VKVideoApp {
       } catch (err) {
         console.warn('[App] Home feed revalidation error:', err);
         if (!hasRenderedCache) {
-          grid.innerHTML = `<div style="color:var(--danger-color); font-size:22px; padding:30px;">Ошибка загрузки видео: ${err.message}</div>`;
+          grid.innerHTML = `
+            <div style="grid-column:1/-1; display:flex; flex-direction:column; gap:18px; padding:30px;">
+              <div style="color:var(--danger-color); font-size:22px;">Ошибка загрузки видео: ${this.escapeHtml(err.message)}</div>
+              <button class="player-btn focusable" id="home-retry-btn" style="width:fit-content;">🔄 Повторить</button>
+            </div>
+          `;
+          const retryBtn = document.getElementById('home-retry-btn');
+          if (retryBtn) {
+            retryBtn.addEventListener('click', () => this.renderHome());
+            if (this.nav) this.nav.setFocus(retryBtn);
+          }
         }
       }
     }
@@ -749,6 +764,7 @@ class VKVideoApp {
   }
 
   async renderSubscriptions() {
+    const subsSeq = (this._subsRenderSeq = (this._subsRenderSeq || 0) + 1);
     const content = document.getElementById('main-content');
     const isAuth = this.api.isAuthorized();
 
@@ -796,7 +812,7 @@ class VKVideoApp {
     const channelsRow = document.getElementById('subs-channels-row');
     const feedGrid = document.getElementById('subs-feed-grid');
     const userSuffix = this.activeUserId ? `user_${this.activeUserId}` : 'guest';
-    this.subsChannelOffset = 24;
+    this.subsChannelOffset = 16;
     this.isLoadingMoreSubs = false;
     this.hasMoreSubsVideos = true;
     this._prefetchedSubsBatch = null;
@@ -845,6 +861,7 @@ class VKVideoApp {
           this.api.getUserSubscriptions(80),
           this.api.getUserSubscriptionsFeed(120, 240, 0)
         ]);
+        if (subsSeq !== this._subsRenderSeq) return;
 
         if (channels && channels.length > 0) {
           this.userSubscribedIds = new Set(channels.map(c => -Math.abs(c.id)));
@@ -857,8 +874,8 @@ class VKVideoApp {
         this.subsChannelsCache = channels;
         this.subsFeedCache = feedVideos;
         this.subsCacheTime = Date.now();
-        this.subsChannelOffset = 24;
-        this.hasMoreSubsVideos = Array.isArray(channels) && channels.length > 24;
+        this.subsChannelOffset = 16;
+        this.hasMoreSubsVideos = Array.isArray(channels) && channels.length > 16;
         try {
           localStorage.setItem(`vk_subs_channels_cache_${userSuffix}`, JSON.stringify(channels));
           localStorage.setItem(`vk_subs_feed_cache_${userSuffix}`, JSON.stringify(feedVideos));
@@ -868,6 +885,9 @@ class VKVideoApp {
           const userScrolled = feedGrid && feedGrid.scrollTop > 80;
           const modalOrPlayerActive = this.isModalOpen() || (this.player && this.player.container.style.display !== 'none');
           if (!hasRenderedCache || (!userScrolled && !modalOrPlayerActive)) {
+            const focusedEl = this.nav && this.nav.currentFocused;
+            const prevFocusedId = (focusedEl && focusedEl.dataset) ? focusedEl.dataset.id : null;
+            const prevWasChannel = Boolean(focusedEl && focusedEl.classList && focusedEl.classList.contains('channel-chip'));
             this.renderChannelsRow(channelsRow, channels);
             feedGrid.innerHTML = '';
             if (feedVideos && feedVideos.length > 0) {
@@ -875,14 +895,33 @@ class VKVideoApp {
             } else {
               feedGrid.innerHTML = '<div style="color:var(--text-muted); font-size: 22px; padding: 30px;">В ленте подписок пока нет новых длинных видео</div>';
             }
-            this.focusCurrentSection();
+            const restored = prevFocusedId
+              ? (prevWasChannel
+                ? channelsRow.querySelector(`.channel-chip[data-id="${prevFocusedId}"]`)
+                : feedGrid.querySelector(`.video-card[data-id="${prevFocusedId}"]`))
+              : null;
+            if (restored && this.nav) {
+              this.nav.setFocus(restored, false);
+            } else {
+              this.focusCurrentSection();
+            }
           }
           if (this.hasMoreSubsVideos) this.scheduleSubsPrefetch();
         }
       } catch (err) {
         console.error('[App] Subscriptions load error:', err);
         if (!hasRenderedCache) {
-          feedGrid.innerHTML = `<div style="color:var(--danger-color); font-size:22px; padding:30px;">Ошибка загрузки подписок: ${err.message}</div>`;
+          feedGrid.innerHTML = `
+            <div style="grid-column:1/-1; display:flex; flex-direction:column; gap:18px; padding:30px;">
+              <div style="color:var(--danger-color); font-size:22px;">Ошибка загрузки подписок: ${this.escapeHtml(err.message)}</div>
+              <button class="player-btn focusable" id="subs-retry-btn" style="width:fit-content;">🔄 Повторить</button>
+            </div>
+          `;
+          const retryBtn = document.getElementById('subs-retry-btn');
+          if (retryBtn) {
+            retryBtn.addEventListener('click', () => this.renderSubscriptions());
+            if (this.nav) this.nav.setFocus(retryBtn);
+          }
         }
       }
     }
@@ -921,12 +960,14 @@ class VKVideoApp {
       card.addEventListener('click', () => {
         const catId = card.dataset.cat;
         const catTitle = card.querySelector('div:last-child').textContent;
+        this.lastSelectedCategory = catId;
         this.selectCategory(catId, catTitle);
       });
     });
   }
 
   async selectCategory(catId, catTitle = null) {
+    const catSeq = (this._catSeq = (this._catSeq || 0) + 1);
     const titles = {
       movies: 'Фильмы 4K',
       series: 'Сериалы',
@@ -939,6 +980,7 @@ class VKVideoApp {
     };
     const resolvedTitle = catTitle || titles[catId] || 'Категория';
     this.currentCategory = catId;
+    this.lastSelectedCategory = catId;
     const content = document.getElementById('main-content');
     content.innerHTML = `
       <div class="section-header">
@@ -953,12 +995,14 @@ class VKVideoApp {
     document.getElementById('cat-back-btn').addEventListener('click', () => {
       this.currentCategory = null;
       this.renderCategories();
-      this.focusCurrentSection();
+      const prevCat = this.lastSelectedCategory && document.querySelector(`.cat-card[data-cat="${this.lastSelectedCategory}"]`);
+      if (prevCat && this.nav) this.nav.setFocus(prevCat);
+      else this.focusCurrentSection();
     });
     const grid = document.getElementById('video-grid');
     this.renderSkeletons(grid, 8);
     const videos = await this.api.getCategory(catId);
-    if (this.currentSection === 'categories' && this.currentCategory === catId) {
+    if (catSeq === this._catSeq && this.currentSection === 'categories' && this.currentCategory === catId) {
       grid.innerHTML = '';
       this.renderVideoCards(grid, videos);
       this.focusCurrentSection();
@@ -1054,7 +1098,7 @@ class VKVideoApp {
           <div class="quick-tags-grid" id="quick-tags-grid">
             ${tags.map(tag => {
               const cleanQuery = tag.replace(/^[🔥#]\s*/, '');
-              return `<button class="quick-tag focusable" data-query="${cleanQuery}">${tag}</button>`;
+              return `<button class="quick-tag focusable" data-query="${this.escapeHtml(cleanQuery)}">${this.escapeHtml(tag)}</button>`;
             }).join('')}
           </div>
         </div>
@@ -1081,21 +1125,26 @@ class VKVideoApp {
     };
 
     if (searchInput) {
+      const searchBox = document.getElementById('search-box');
       // Keep query synced while user is typing without aggressively clearing or auto-searching
       searchInput.addEventListener('input', () => {
         this.searchQuery = searchInput.value;
-        const textEl = document.getElementById('search-display-text');
-        if (textEl) {
-          textEl.textContent = this.searchQuery || 'Поиск...';
-          if (this.searchQuery) textEl.classList.remove('placeholder');
-          else textEl.classList.add('placeholder');
-        }
       });
 
       searchInput.addEventListener('focus', () => {
-        setTimeout(() => {
-          try { searchInput.select(); } catch (e) {}
-        }, 10);
+        if (searchBox) searchBox.classList.add('has-input-focus');
+        try {
+          const len = searchInput.value ? searchInput.value.length : 0;
+          if (typeof searchInput.setSelectionRange === 'function') {
+            searchInput.setSelectionRange(len, len);
+          }
+        } catch (e) {}
+      });
+
+      searchInput.addEventListener('blur', () => {
+        if (searchBox && !searchInput.classList.contains('focused')) {
+          searchBox.classList.remove('has-input-focus');
+        }
       });
 
       // User confirmed/committed input (e.g. voice speech-to-text done or IME commit)
@@ -1147,6 +1196,7 @@ class VKVideoApp {
     });
 
     document.getElementById('clear-search-btn').addEventListener('click', () => {
+      this._searchSeq = (this._searchSeq || 0) + 1;
       this.searchQuery = '';
       if (searchInput) searchInput.value = '';
       document.getElementById('search-results-grid').innerHTML = '';
@@ -1216,6 +1266,10 @@ class VKVideoApp {
     document.getElementById('kb-do-search').addEventListener('click', () => {
       this.searchQuery = this.normalizeVoiceQuery(this.searchQuery);
       this.updateSearchInput();
+      if (!this.searchQuery || !this.searchQuery.trim()) {
+        this.showToast('Введите запрос для поиска');
+        return;
+      }
       this.executeSearch();
     });
   }
@@ -1225,20 +1279,11 @@ class VKVideoApp {
     if (input) {
       input.value = this.searchQuery || '';
     }
-    const textEl = document.getElementById('search-display-text');
-    if (textEl) {
-      if (this.searchQuery) {
-        textEl.textContent = this.searchQuery;
-        textEl.classList.remove('placeholder');
-      } else {
-        textEl.textContent = 'Введите запрос...';
-        textEl.classList.add('placeholder');
-      }
-    }
   }
 
   async executeSearch() {
     if (!this.searchQuery || !this.searchQuery.trim()) return;
+    const searchSeq = (this._searchSeq = (this._searchSeq || 0) + 1);
     const grid = document.getElementById('search-results-grid');
     const kb = document.getElementById('tv-keyboard');
     const quickTagsSec = document.getElementById('quick-tags-section');
@@ -1252,7 +1297,7 @@ class VKVideoApp {
     this.showToast(`Поиск: "${this.searchQuery}"`);
 
     const results = await this.api.search(this.searchQuery, 60);
-    if (this.currentSection !== 'search') return;
+    if (searchSeq !== this._searchSeq || this.currentSection !== 'search') return;
     grid.innerHTML = '';
     if (!results || results.length === 0) {
       grid.innerHTML = `
@@ -1367,9 +1412,12 @@ class VKVideoApp {
 
   async playByDirectId(input) {
     let videoId = input;
-    const match = input.match(/video(-?\d+_\d+)/);
+    const match = input.match(/(?:video|clip)(-?\d+_\d+)/);
+    const oidMatch = input.match(/[?&]oid=(-?\d+)&id=(\d+)/);
     if (match) {
       videoId = match[1];
+    } else if (oidMatch) {
+      videoId = `${oidMatch[1]}_${oidMatch[2]}`;
     }
     return this.launchVideoById(videoId);
   }
@@ -1392,16 +1440,18 @@ class VKVideoApp {
   }
 
   async renderHistory() {
+    const histSeq = (this._histRenderSeq = (this._histRenderSeq || 0) + 1);
     this.initThumbnailObserver();
     const content = document.getElementById('main-content');
     const isAuth = this.api.isAuthorized();
+    const showGuestClearBtn = !isAuth && Array.isArray(this.history) && this.history.length > 0;
     content.innerHTML = `
       <div class="section-header section-header-row">
         <div>
           <div class="section-title">История просмотров</div>
-          ${isAuth ? '<div class="section-subtitle">Синхронизирована с вашим аккаунтом VK Видео (ТВ, телефон и ПК)</div>' : ''}
+          ${isAuth ? '<div class="section-subtitle">Единая история просмотров VK Видео (синхронизируется между ТВ, телефоном и ПК)</div>' : ''}
         </div>
-        <button class="player-btn focusable" id="clear-hist-btn" style="font-size:16px; flex-shrink:0;">Очистить локальную</button>
+        ${showGuestClearBtn ? '<button class="player-btn focusable" id="clear-hist-btn" style="font-size:16px; flex-shrink:0;">Очистить историю</button>' : ''}
       </div>
       <div class="video-grid" id="video-grid"></div>
     `;
@@ -1409,11 +1459,24 @@ class VKVideoApp {
     const clearBtn = document.getElementById('clear-hist-btn');
     if (clearBtn) {
       clearBtn.addEventListener('click', async () => {
+        if (clearBtn.dataset.confirmPending !== '1') {
+          clearBtn.dataset.confirmPending = '1';
+          const origText = clearBtn.textContent;
+          clearBtn.textContent = 'Подтвердить очистку?';
+          this.showToast('Нажмите ещё раз для очистки локальной истории');
+          setTimeout(() => {
+            if (clearBtn && clearBtn.dataset.confirmPending === '1') {
+              clearBtn.dataset.confirmPending = '0';
+              clearBtn.textContent = origText;
+            }
+          }, 4000);
+          return;
+        }
         this.history = [];
         this.saveUserScopedData('history', []);
         await this.renderHistory();
         this.focusCurrentSection();
-        this.showToast('Локальная история очищена');
+        this.showToast('История очищена');
       });
     }
 
@@ -1429,6 +1492,7 @@ class VKVideoApp {
     if (isAuth) {
       try {
         const serverHistory = await this.api.getServerWatchHistory(40);
+        if (histSeq !== this._histRenderSeq || this.currentSection !== 'history') return;
         if (this.api.lastServerProgress || (this.api._smartTvContextCache && this.api._smartTvContextCache.serverProgress)) {
           const srvProgMap = (this.api._smartTvContextCache && this.api._smartTvContextCache.serverProgress) || this.api.lastServerProgress || {};
           let changed = false;
@@ -1443,17 +1507,28 @@ class VKVideoApp {
 
         const merged = this.api.mergeHistories(this.history, serverHistory);
         if (this.currentSection === 'history') {
-          grid.innerHTML = '';
-          if (merged.length === 0) {
-            grid.innerHTML = '<div style="color:#8b949e; font-size:22px;">История пуста</div>';
-          } else {
-            this.renderVideoCards(grid, merged);
-            this.focusCurrentSection();
+          const userScrolled = grid && grid.scrollTop > 80;
+          const modalOrPlayerActive = this.isModalOpen() || (this.player && this.player.container.style.display !== 'none');
+          if (this.history.length === 0 || (!userScrolled && !modalOrPlayerActive)) {
+            const focusedEl = this.nav && this.nav.currentFocused;
+            const prevFocusedId = (focusedEl && focusedEl.dataset) ? focusedEl.dataset.id : null;
+            grid.innerHTML = '';
+            if (merged.length === 0) {
+              grid.innerHTML = '<div style="color:#8b949e; font-size:22px;">История пуста</div>';
+            } else {
+              this.renderVideoCards(grid, merged);
+              const restored = prevFocusedId ? grid.querySelector(`.video-card[data-id="${prevFocusedId}"]`) : null;
+              if (restored && this.nav) {
+                this.nav.setFocus(restored, false);
+              } else {
+                this.focusCurrentSection();
+              }
+            }
           }
         }
       } catch (e) {
         console.warn('[App] Server history fetch warning:', e);
-        if (this.currentSection === 'history' && this.history.length === 0) {
+        if (histSeq === this._histRenderSeq && this.currentSection === 'history' && this.history.length === 0) {
           grid.innerHTML = '<div style="color:#8b949e; font-size:22px;">История пуста</div>';
         }
       }
@@ -1525,7 +1600,6 @@ class VKVideoApp {
                onerror="this.src='assets/splashBackground.png'">
           <div class="card-badges-row">
             ${video.isLive ? '<span class="badge-overlay-live">🔴 LIVE</span>' : ''}
-            ${video.isRecommended ? '<span class="badge-overlay-rec">💡 РЕКОМЕНДАЦИЯ</span>' : ''}
             ${video.is4K && !video.isLive ? '<span class="badge-overlay-4k">4K UHD</span>' : ''}
             ${video.isHD && !video.is4K && !video.isLive ? '<span class="badge-overlay-fhd">1080p</span>' : ''}
           </div>
@@ -1684,11 +1758,15 @@ class VKVideoApp {
     });
     container.appendChild(fragment);
 
-    // Memory Guard: prune videoMap cache when it grows large (> 600 items)
+    // Memory Guard: prune offscreen videoMap entries only when cache grows very large (> 1500 items)
     const keys = Object.keys(this.videoMap);
-    if (keys.length > 600) {
-      for (let i = 0; i < 200; i++) {
-        delete this.videoMap[keys[i]];
+    if (keys.length > 1500) {
+      let pruned = 0;
+      for (let i = 0; i < keys.length && pruned < 300; i++) {
+        if (!container._renderedIds || !container._renderedIds.has(keys[i])) {
+          delete this.videoMap[keys[i]];
+          pruned++;
+        }
       }
     }
   }
@@ -1738,6 +1816,20 @@ class VKVideoApp {
     }
   }
 
+  _getHomeRenderedIds() {
+    const grid = document.getElementById('video-grid');
+    if (grid && grid._renderedIds instanceof Set) {
+      return new Set(grid._renderedIds);
+    }
+    const ids = new Set();
+    if (Array.isArray(this.homeFeedCache)) {
+      for (const v of this.homeFeedCache) {
+        if (v && v.id) ids.add(v.id);
+      }
+    }
+    return ids;
+  }
+
   async loadMoreHomeShelves() {
     if (this.isLoadingMoreHome || !this.hasMoreHomeVideos || this.currentSection !== 'home') return;
     this.isLoadingMoreHome = true;
@@ -1752,7 +1844,8 @@ class VKVideoApp {
         this.homeFeedOffset,
         36,
         this.history,
-        this.watchProgress
+        this.watchProgress,
+        this._getHomeRenderedIds()
       );
 
       if (moreVideos && moreVideos.length > 0) {
@@ -1807,7 +1900,7 @@ class VKVideoApp {
       if (this.currentSection === 'home' && this.hasMoreHomeVideos) {
         this.prefetchNextHomeBatch();
       }
-    }, 350);
+    }, 1200);
   }
 
   prefetchNextHomeBatch() {
@@ -1819,7 +1912,8 @@ class VKVideoApp {
       offsetSnap,
       48,
       this.history,
-      this.watchProgress
+      this.watchProgress,
+      this._getHomeRenderedIds()
     ).then(items => {
       if (Array.isArray(items) && items.length > 0) {
         this._prefetchedHomeBatch = { offset: offsetSnap, items };
@@ -1856,7 +1950,8 @@ class VKVideoApp {
           this.homeFeedOffset,
           48,
           this.history,
-          this.watchProgress
+          this.watchProgress,
+          this._getHomeRenderedIds()
         );
       }
 
@@ -1883,14 +1978,14 @@ class VKVideoApp {
       if (this.currentSection === 'subscriptions' && this.hasMoreSubsVideos) {
         this.prefetchNextSubsBatch();
       }
-    }, 350);
+    }, 1200);
   }
 
   prefetchNextSubsBatch() {
     if (this._prefetchedSubsBatch || this._prefetchSubsPromise || !this.hasMoreSubsVideos) {
       return this._prefetchSubsPromise;
     }
-    const chOffset = this.subsChannelOffset || 24;
+    const chOffset = this.subsChannelOffset || 16;
     const reqPromise = this.api.getUserSubscriptionsFeed(120, 240, chOffset)
       .then(items => {
         if (Array.isArray(items) && items.length > 0) {
@@ -1926,12 +2021,12 @@ class VKVideoApp {
         moreVideos = await this._prefetchSubsPromise;
         this._prefetchedSubsBatch = null;
       } else {
-        moreVideos = await this.api.getUserSubscriptionsFeed(120, 240, this.subsChannelOffset || 24);
+        moreVideos = await this.api.getUserSubscriptionsFeed(120, 240, this.subsChannelOffset || 16);
       }
 
       if (this.currentSection !== 'subscriptions') return;
 
-      this.subsChannelOffset = (this.subsChannelOffset || 24) + 24;
+      this.subsChannelOffset = (this.subsChannelOffset || 16) + 16;
       if (moreVideos && moreVideos.length > 0) {
         this.appendVideoCards(feedGrid, moreVideos);
         const totalChannels = Array.isArray(this.subsChannelsCache) ? this.subsChannelsCache.length : 0;
@@ -1979,9 +2074,12 @@ class VKVideoApp {
 
     const ownerId = parseInt(video.id.split('_')[0], 10);
 
-    // Channel subscription handler
+    // Channel subscription handler (groups.join/leave applies to channels with negative ownerId)
     if (btnSub && subTextEl) {
-      if (!this.api.isAuthorized()) {
+      if (isNaN(ownerId) || ownerId >= 0) {
+        btnSub.style.display = 'none';
+      } else if (!this.api.isAuthorized()) {
+        btnSub.style.display = 'flex';
         subTextEl.textContent = '➕ Войти, чтобы подписаться';
         btnSub.onclick = (e) => {
           if (!canClick()) return;
@@ -1989,6 +2087,7 @@ class VKVideoApp {
           this.openQRModal();
         };
       } else {
+        btnSub.style.display = 'flex';
         const isSubscribed = this.userSubscribedIds && this.userSubscribedIds.has(ownerId);
         subTextEl.textContent = isSubscribed ? '➖ Отписаться от канала' : '➕ Подписаться на канал';
 
@@ -2068,21 +2167,34 @@ class VKVideoApp {
       this.favorites.splice(idx, 1);
       this.showToast('Удалено из избранного');
     } else {
-      this.favorites.push(video);
+      this.favorites.unshift(video);
       this.showToast('⭐ Добавлено в избранное');
     }
     this.saveUserScopedData('favorites', this.favorites);
     if (this.currentSection === 'favorites') {
       this.renderFavorites();
+      this.focusCurrentSection();
     }
   }
 
   async renderChannel(ownerId, channelName = 'Канал') {
+    const chanSeq = (this._channelSeq = (this._channelSeq || 0) + 1);
+    const prevSec = this.currentChannel ? this.currentChannel.previousSection : (this.currentSection || 'home');
     this.currentChannel = {
       ownerId: ownerId,
       channelName: channelName,
-      previousSection: this.currentSection || 'home'
+      previousSection: prevSec
     };
+    this.channelVideoOffset = 40;
+    this.isLoadingMoreChannel = false;
+    this.hasMoreChannelVideos = true;
+
+    const numOwner = parseInt(ownerId, 10);
+    const canSubscribe = !isNaN(numOwner) && numOwner < 0;
+    const isSubInitial = canSubscribe && this.userSubscribedIds && this.userSubscribedIds.has(numOwner);
+    const subLabel = !this.api.isAuthorized()
+      ? '➕ Подписаться'
+      : (isSubInitial ? '✓ Вы подписаны' : '➕ Подписаться');
 
     const safeChannel = this.escapeHtml(channelName || 'Канал');
     const content = document.getElementById('main-content');
@@ -2091,6 +2203,7 @@ class VKVideoApp {
         <div class="section-title">
           <span>📺 Канал: ${safeChannel}</span>
           <button class="player-btn focusable" id="channel-back-btn" style="font-size: 16px; padding: 6px 16px; margin-left: 15px;">⬅ Назад</button>
+          ${canSubscribe ? `<button class="player-btn focusable" id="channel-sub-btn" style="font-size: 16px; padding: 6px 18px; margin-left: 6px;">${subLabel}</button>` : ''}
         </div>
         <div class="section-subtitle">Полноформатные видео канала без рекламы и шортсов</div>
       </div>
@@ -2101,26 +2214,113 @@ class VKVideoApp {
       this.handleBack();
     });
 
+    const subBtn = document.getElementById('channel-sub-btn');
+    if (subBtn && canSubscribe) {
+      if (this.api.isAuthorized()) {
+        this.api.checkIsSubscribed(numOwner).then(actual => {
+          if (chanSeq !== this._channelSeq || !this.currentChannel) return;
+          if (actual) this.userSubscribedIds.add(numOwner);
+          else this.userSubscribedIds.delete(numOwner);
+          subBtn.textContent = actual ? '✓ Вы подписаны' : '➕ Подписаться';
+        }).catch(() => {});
+      }
+      subBtn.addEventListener('click', async () => {
+        if (!this.api.isAuthorized()) {
+          this.openQRModal();
+          return;
+        }
+        const curSub = this.userSubscribedIds && this.userSubscribedIds.has(numOwner);
+        try {
+          if (curSub) {
+            await this.api.unsubscribeChannel(numOwner);
+            if (this.userSubscribedIds) this.userSubscribedIds.delete(numOwner);
+            subBtn.textContent = '➕ Подписаться';
+            this.showToast(`Вы отписались от канала`);
+          } else {
+            await this.api.subscribeChannel(numOwner);
+            if (this.userSubscribedIds) this.userSubscribedIds.add(numOwner);
+            subBtn.textContent = '✓ Вы подписаны';
+            this.showToast(`Вы подписались на канал`);
+          }
+          this.subsFeedCache = null;
+          this.subsChannelsCache = null;
+          this.subsCacheTime = 0;
+        } catch (err) {
+          this.showToast(`Ошибка: ${err.message}`);
+        }
+      });
+    }
+
     const grid = document.getElementById('video-grid');
+    if (grid) {
+      grid.addEventListener('scroll', () => {
+        if (this.currentChannel && !this.isLoadingMoreChannel && this.hasMoreChannelVideos) {
+          if (grid.scrollTop + grid.clientHeight >= grid.scrollHeight - 1600) {
+            this.loadMoreChannelVideos(ownerId, channelName);
+          }
+        }
+      }, { passive: true });
+    }
+
     this.renderSkeletons(grid, 8);
     this.showToast(`Загрузка канала: ${channelName}...`);
 
     try {
-      const videos = await this.api.getChannelVideos(ownerId, 40, channelName, 240);
-      if (!this.currentChannel || String(this.currentChannel.ownerId) !== String(ownerId)) return;
+      const videos = await this.api.getChannelVideos(ownerId, 40, channelName, 240, 0);
+      if (chanSeq !== this._channelSeq || !this.currentChannel || String(this.currentChannel.ownerId) !== String(ownerId)) return;
       if ((!channelName || channelName === 'Канал') && videos && videos.length > 0 && videos[0].author) {
+        this.currentChannel.channelName = videos[0].author;
         const titleSpan = content.querySelector('.section-title span');
         if (titleSpan) titleSpan.textContent = `📺 Канал: ${videos[0].author}`;
       }
       grid.innerHTML = '';
       if (!videos || videos.length === 0) {
         grid.innerHTML = '<div style="color:var(--text-muted); font-size:22px; padding:30px;">На этом канале нет доступных длинных видео</div>';
+        this.hasMoreChannelVideos = false;
       } else {
         this.renderVideoCards(grid, videos);
+        this.hasMoreChannelVideos = videos.length >= 10;
       }
       this.focusCurrentSection();
     } catch (err) {
-      grid.innerHTML = `<div style="color:var(--danger-color); font-size:22px; padding:30px;">Ошибка загрузки видео канала: ${this.escapeHtml(err.message)}</div>`;
+      if (chanSeq !== this._channelSeq || !this.currentChannel || String(this.currentChannel.ownerId) !== String(ownerId)) return;
+      grid.innerHTML = `
+        <div style="grid-column:1/-1; display:flex; flex-direction:column; gap:18px; padding:30px;">
+          <div style="color:var(--danger-color); font-size:22px;">Ошибка загрузки видео канала: ${this.escapeHtml(err.message)}</div>
+          <button class="player-btn focusable" id="channel-retry-btn" style="width:fit-content;">🔄 Повторить</button>
+        </div>
+      `;
+      const retryBtn = document.getElementById('channel-retry-btn');
+      if (retryBtn) {
+        retryBtn.addEventListener('click', () => this.renderChannel(ownerId, channelName));
+        if (this.nav) this.nav.setFocus(retryBtn);
+      }
+    }
+  }
+
+  async loadMoreChannelVideos(ownerId, channelName) {
+    if (this.isLoadingMoreChannel || !this.hasMoreChannelVideos || !this.currentChannel) return;
+    if (String(this.currentChannel.ownerId) !== String(ownerId)) return;
+    this.isLoadingMoreChannel = true;
+    const grid = document.getElementById('video-grid');
+    if (!grid) {
+      this.isLoadingMoreChannel = false;
+      return;
+    }
+    try {
+      const offset = this.channelVideoOffset || 40;
+      const more = await this.api.getChannelVideos(ownerId, 40, channelName || this.currentChannel.channelName, 240, offset);
+      if (!this.currentChannel || String(this.currentChannel.ownerId) !== String(ownerId)) return;
+      this.channelVideoOffset = offset + 40;
+      if (more && more.length > 0) {
+        this.appendVideoCards(grid, more);
+      } else {
+        this.hasMoreChannelVideos = false;
+      }
+    } catch (e) {
+      this.hasMoreChannelVideos = false;
+    } finally {
+      this.isLoadingMoreChannel = false;
     }
   }
 
@@ -2158,6 +2358,10 @@ class VKVideoApp {
         if (statusEl) statusEl.textContent = 'Ошибка получения кода: ' + e.message;
         if (refreshBtn) {
           refreshBtn.onclick = () => this.openQRModal(true);
+          this.nav.setFocus(refreshBtn);
+        } else {
+          const closeQrBtn = document.getElementById('btn-close-qr');
+          if (closeQrBtn) this.nav.setFocus(closeQrBtn);
         }
         return;
       }
@@ -2383,6 +2587,7 @@ class VKVideoApp {
       m.style.pointerEvents = 'auto';
     });
     if (this.player.container.style.display !== 'none') {
+      this.player.wakeOSD(4500);
       this.nav.setFocus(document.getElementById('btn-play-pause'));
     } else {
       this.focusCurrentSection();
@@ -2410,9 +2615,12 @@ class VKVideoApp {
       return;
     }
     if (this.currentCategory) {
+      const prevCatId = this.lastSelectedCategory || this.currentCategory;
       this.currentCategory = null;
       this.renderCategories();
-      this.focusCurrentSection();
+      const catEl = prevCatId && document.querySelector(`.cat-card[data-cat="${prevCatId}"]`);
+      if (catEl && this.nav) this.nav.setFocus(catEl);
+      else this.focusCurrentSection();
       return;
     }
     // If on search screen: close on-screen keyboard first, otherwise clear search and restore trending cloud
@@ -2431,6 +2639,7 @@ class VKVideoApp {
         return;
       }
       if (this.searchQuery || (resultsGrid && resultsGrid.children.length > 0)) {
+        this._searchSeq = (this._searchSeq || 0) + 1;
         this.searchQuery = '';
         if (searchInput) {
           searchInput.value = '';
@@ -2509,7 +2718,18 @@ class VKVideoApp {
       if (this.nav && this.nav.currentFocused && document.getElementById('sidebar').contains(this.nav.currentFocused)) {
         if (!this.isNavigatingSection) return;
       }
-      const target = document.querySelector('#main-content .focusable') || activeNav;
+      let target = null;
+      if (this.currentSection === 'subscriptions') {
+        target = document.querySelector('#subs-channels-row .channel-chip.focusable')
+          || document.querySelector('#subs-feed-grid .video-card.focusable')
+          || document.querySelector('#main-content .focusable');
+      } else if (this.currentSection === 'search' || this.currentSection === 'direct') {
+        target = document.querySelector('#main-content .focusable');
+      } else {
+        target = document.querySelector('#main-content .video-card.focusable')
+          || document.querySelector('#main-content .focusable');
+      }
+      if (!target) target = activeNav;
       if (target && this.nav) this.nav.setFocus(target);
     }, 50);
   }
@@ -2531,6 +2751,7 @@ class VKVideoApp {
       duration: durStr,
       views: viewsStr,
       thumbnail: video.thumbnail || '',
+      date: video.date || null,
       is4K: !!(video.is4K || (video.maxQuality && video.maxQuality.includes('4K'))),
       watchedAt: Date.now()
     });

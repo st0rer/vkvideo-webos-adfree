@@ -56,6 +56,7 @@ class SpatialNavigation {
     // Handle LG Magic Remote Wheel scroll
     window.addEventListener('wheel', (e) => {
       if (this.app.player && this.app.player.container.style.display !== 'none') {
+        if (this.app.player.currentVideo && this.app.player.currentVideo.isLive) return;
         if (e.deltaY < 0) this.app.player.seekProgressive(10);
         else if (e.deltaY > 0) this.app.player.seekProgressive(-10);
         return;
@@ -193,13 +194,17 @@ class SpatialNavigation {
         const dir = key === 39 ? 1 : -1;
         if (osdHidden || player.isSeeking) {
           // Seeking mode: accelerated seek WITHOUT waking the heavy OSD menu!
-          player.seekAccelerated(dir);
+          if (!player.currentVideo || !player.currentVideo.isLive) {
+            player.seekAccelerated(dir);
+          }
         } else {
           // OSD visible:
           if (this.currentFocused && this.currentFocused.id === 'progress-track') {
-            player.seekAccelerated(dir);
+            if (!player.currentVideo || !player.currentVideo.isLive) {
+              player.seekAccelerated(dir);
+            }
           } else {
-            // Navigate between control buttons
+            // Navigate only across visible control buttons
             const buttons = [
               document.getElementById('btn-play-pause'),
               document.getElementById('btn-rewind'),
@@ -207,7 +212,7 @@ class SpatialNavigation {
               document.getElementById('btn-quality'),
               document.getElementById('btn-speed'),
               document.getElementById('btn-close-player')
-            ].filter(Boolean);
+            ].filter(btn => btn && (!btn.style || btn.style.display !== 'none'));
 
             let curIdx = buttons.indexOf(this.currentFocused);
             if (curIdx === -1) {
@@ -234,7 +239,7 @@ class SpatialNavigation {
           this.setFocus(document.getElementById('btn-play-pause'));
         } else {
           const progressTrack = document.getElementById('progress-track');
-          if (progressTrack && this.currentFocused !== progressTrack) {
+          if (progressTrack && progressTrack.classList && progressTrack.classList.contains('focusable') && this.currentFocused !== progressTrack) {
             this.setFocus(progressTrack);
           }
           player.wakeOSD(4500);
@@ -564,11 +569,19 @@ class SpatialNavigation {
     if (this.currentFocused) {
       this.currentFocused.classList.remove('focused');
       this.currentFocused.blur();
+      if (this.currentFocused.id === 'search-real-input') {
+        const box = document.getElementById('search-box');
+        if (box) box.classList.remove('has-input-focus');
+      }
     }
     this.currentFocused = element;
     if (element) {
       element.classList.add('focused');
       element.focus();
+      if (element.id === 'search-real-input') {
+        const box = document.getElementById('search-box');
+        if (box) box.classList.add('has-input-focus');
+      }
 
       const shelfRow = element.closest('.shelf-row');
       if (shelfRow && shelfRow.dataset.shelfId) {

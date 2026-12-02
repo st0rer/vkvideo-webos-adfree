@@ -334,10 +334,10 @@ test('VKApi - getSmartFeed ranks top channels and interleaves external recommend
   assert.ok(rec);
   assert.equal(rec.isRecommended, true);
 
-  // Verify strictly sorted chronologically (newest first: 1700000900 > 1700000500 > 1700000100)
-  assert.equal(smartFeed[0].id, '-20_201');
-  assert.equal(smartFeed[1].id, '-999_901');
-  assert.equal(smartFeed[2].id, '-10_101');
+  // Verify hybrid relevance + freshness ordering preserves newer subscribed upload ahead of older one
+  const idx20 = smartFeed.findIndex(v => v.id === '-20_201');
+  const idx10 = smartFeed.findIndex(v => v.id === '-10_101');
+  assert.ok(idx20 !== -1 && idx10 !== -1 && idx20 < idx10, 'Newer subscribed video must outrank older equally-scored subscribed video');
 });
 
 test('VKApi - search uses video.search, strictly filters out short videos/clips, and preserves search relevance order', async () => {
@@ -1193,10 +1193,254 @@ test('VKApi - Subscriptions shares single groups.get call, caps initial batch to
 
   assert.equal(channels.length, 60);
   assert.equal(groupsGetCalls, 1, 'getUserSubscriptions and getUserSubscriptionsFeed must share 1 groups.get call');
-  assert.equal(queriedOwners.length, 24, 'Initial Subscriptions batch must query at most 24 channels');
-  assert.equal(page1.length, 24);
+  assert.equal(queriedOwners.length, 16, 'Initial Subscriptions batch must query at most 16 channels');
+  assert.equal(page1.length, 16);
 
-  const page2 = await api.getUserSubscriptionsFeed(120, 240, 24);
+  const page2 = await api.getUserSubscriptionsFeed(120, 240, 16);
   assert.equal(groupsGetCalls, 1, 'Subsequent paged Subscriptions fetch reuses cached groups.get');
-  assert.equal(page2.length, 24, 'Paged Subscriptions fetch loads next 24 channels');
+  assert.equal(page2.length, 16, 'Paged Subscriptions fetch loads next 16 channels');
+});
+
+test('VKApi - parseViewsCount accurately decodes formatted Russian views and boosts million-view recommendations', async () => {
+  const api = new VKApi();
+  assert.equal(api.parseViewsCount('2.5 млн'), 2500000);
+  assert.equal(api.parseViewsCount('10.0 млн'), 10000000);
+  assert.equal(api.parseViewsCount('25 тыс.'), 25000);
+  assert.equal(api.parseViewsCount('500'), 500);
+  assert.equal(api.parseViewsCount('0 просмотров'), 0);
+
+  const now = Math.floor(Date.now() / 1000);
+  api.callMethod = async (method) => {
+    if (method === 'video.search') {
+      return {
+        items: [
+          { id: 1, owner_id: -801, title: 'Видео 300 просмотров про шоу', duration: 1500, views: 300, date: now - 3600, width: 1920, height: 1080 },
+          { id: 2, owner_id: -802, title: 'Хит 2.5 млн просмотров про шоу', duration: 1500, views: 2500000, date: now - 3600, width: 1920, height: 1080 }
+        ],
+        groups: [{ id: 801, name: 'Малый канал' }, { id: 802, name: 'Популярный канал' }]
+      };
+    }
+    return { items: [] };
+  };
+
+  const recs = await api.getSmartRecommendations(new Set(), [{ id: '-10_1', title: 'Большое шоу выпуск' }], {}, [], 10);
+  const idxLow = recs.findIndex(v => v.id === '-801_1');
+  const idxHigh = recs.findIndex(v => v.id === '-802_2');
+  assert.ok(idxHigh !== -1 && idxLow !== -1 && idxHigh < idxLow, 'Million-view recommendation must outrank 300-view clip of equal age');
+});
+
+test('VKApi - Recommendation engine ignores 15s accidental bails and prioritizes deeply watched channels & tech genre', async () => {
+  const api = new VKApi();
+  api.setToken('mock_depth_token');
+  const now = Math.floor(Date.now() / 1000);
+
+  // User accidentally clicked comedy (-125215074_1, bailed at 12s / 1%) and deeply watched Tech (-26284064_2, 85%)
+  const history = [
+    { id: '-125215074_1', title: 'Есть вопросики | Случайный клик', author: 'Ида Галич' },
+    { id: '-26284064_2', title: 'Большой обзор нового смартфона и ноутбука', author: 'Wylsacom' },
+    { id: '-39447662_3', title: 'Тест видеокарты AMD и процессора для ПК', author: 'IXBT.com' }
+  ];
+  const progress = {
+    '-125215074_1': { currentTime: 12, duration: 2400, percent: 1 },
+    '-26284064_2': { currentTime: 1700, duration: 2000, percent: 85 }
+  };
+
+  const profile = api.analyzeUserPreferences(history, [], [], [], progress);
+  assert.equal(profile[0].key, 'tech', 'Deeply watched tech history must beat shallow comedy bail without fixed comedy bias');
+
+  const seeds = api.extractRecommendationSeeds(history, progress);
+  assert.equal(seeds.some(s => s.toLowerCase().includes('случайный клик')), false, '15s bail must not generate search seeds');
+
+  const queriedChannelIds = [];
+  api.getChannelVideos = async (ownerId) => {
+    queriedChannelIds.push(ownerId);
+    return [{ id: `${ownerId}_99`, title: 'Техно-новинка обзор', author: 'Tech', date: now - 1000, duration: '20:00', viewsCount: 150000 }];
+  };
+  api.callMethod = async () => ({ items: [] });
+
+  await api.getSmartRecommendations(new Set(), history, progress, [], 12);
+  assert.ok(queriedChannelIds.slice(0, 3).includes(-39447662) || queriedChannelIds.slice(0, 3).includes(-26284064), 'Top genre tech lookalike channels must receive reserved slots before premier comedy list');
+});
+
+test('VKApi - getSmartFeed ranks high-affinity Discover recommendations above less relevant fresher clips', async () => {
+  const api = new VKApi();
+  api.setToken('mock_hybrid_rank');
+  const now = Math.floor(Date.now() / 1000);
+
+  api.callMethod = async (method, params) => {
+    if (method === 'groups.get') {
+      return { items: [{ id: 10, name: 'Обычный канал' }] };
+    }
+    if (method === 'video.get' && params.owner_id === -10) {
+      return {
+        items: [
+          // Uploaded 1 hour ago from unengaged subscription
+          { id: 101, owner_id: -10, title: 'Обычный выпуск подписки', duration: 900, views: 500, date: now - 3600, width: 1920, height: 1080 }
+        ]
+      };
+    }
+    if (method === 'video.getVideoDiscover') {
+      return {
+        items: [
+          // Highly relevant Discover hit with 1.2M views from 2 days ago
+          { id: 505, owner_id: -999, title: 'Главный выпуск шоу с гостем', duration: 3600, views: 1200000, date: now - 2 * 86400, width: 3840, height: 2160 }
+        ],
+        groups: [{ id: 999, name: 'Топ Шоу' }]
+      };
+    }
+    return { items: [] };
+  };
+
+  const feed = await api.getSmartFeed(20, [{ id: '-20_1', title: 'Любимое шоу выпуск 1' }], {});
+  assert.equal(feed[0].id, '-999_505', 'High-affinity Discover 4K hit from 2 days ago should outrank low-affinity clip from 1 hour ago');
+});
+
+test('VKApi - getMoreSmartFeedVideos paginates SmartTV "Все" block, filters stopWords channels, and respects passedExcludedIds', async () => {
+  const api = new VKApi();
+  api.setToken('mock_more_paging');
+  const now = Math.floor(Date.now() / 1000);
+  const queriedOwners = [];
+  let requestedAllBlockCursor = null;
+
+  api.callMethod = async (method, params) => {
+    if (method === 'groups.get') {
+      return {
+        items: [
+          { id: 111, name: 'Администрация города Оханск' },
+          { id: 222, name: 'Хорошее Шоу Канал', verified: 1, members_count: 200000 }
+        ]
+      };
+    }
+    if (method === 'fave.getPages') return { items: [] };
+    if (method === 'catalog.getVideoSmartTV') {
+      return { catalog: { sections: [{ id: 's1', title: 'Главная', url: 'https://vkvideo.ru' }] } };
+    }
+    if (method === 'catalog.getSectionBlocksLinks') {
+      return {
+        blocks: [
+          { block_id: 'b_all', title: 'Все', next_from: 'all_page_2' },
+          { block_id: 'b_cw', title: 'Продолжить просмотр' }
+        ],
+        first_block_data: { videos: [], next_from: 'all_page_2' }
+      };
+    }
+    if (method === 'catalog.getBlockItems') {
+      if (params.block_id === 'b_all') {
+        requestedAllBlockCursor = params.start_from;
+        return {
+          block: { next_from: 'all_page_3' },
+          videos: [
+            { id: 7001, owner_id: -700, title: 'Серверная лента Всё — ролик 1', duration: 1500, views: 800000, date: now - 1800, width: 1920, height: 1080 }
+          ],
+          groups: [{ id: 700, name: 'Серверный Автор' }]
+        };
+      }
+      return { videos: [] };
+    }
+    if (method === 'video.get') {
+      queriedOwners.push(params.owner_id);
+      return {
+        items: [
+          { id: 1, owner_id: params.owner_id, title: 'Уже показанное видео', duration: 900, date: now - 600, width: 1920, height: 1080 },
+          { id: 2, owner_id: params.owner_id, title: 'Новое видео при догрузке', duration: 900, date: now - 700, width: 1920, height: 1080 }
+        ]
+      };
+    }
+    return { items: [] };
+  };
+
+  const batch = await api.getMoreSmartFeedVideos(48, 12, [], {}, new Set(['-222_1']));
+  assert.equal(requestedAllBlockCursor, 'all_page_2', 'Deep scroll must fetch next page of server "Все" block');
+  assert.equal(queriedOwners.includes(-111), false, 'Stop-word channels must be filtered out during deep scroll');
+  assert.equal(batch.some(v => v.id === '-222_1'), false, 'Already rendered video in passedExcludedIds must not be returned again');
+  assert.ok(batch.some(v => v.id === '-700_7001'), 'Paged server "Все" item must appear in batch');
+});
+
+test('VKApi - server history sync reads Library "История просмотра" and dispatches addViewingHistoryRecord / viewSegments / removeViewingHistoryRecords', async () => {
+  const api = new VKApi();
+  api.setToken('mock_server_sync');
+  const now = Math.floor(Date.now() / 1000);
+  const sentCalls = [];
+
+  api.callMethod = async (method, params) => {
+    sentCalls.push({ method, params });
+    if (method === 'catalog.getVideoSmartTV') {
+      return {
+        catalog: {
+          sections: [
+            { id: 'sec_main', title: 'Главная', url: 'https://vkvideo.ru' },
+            { id: 'sec_bib', title: 'Библиотека', icon: 'my' }
+          ]
+        }
+      };
+    }
+    if (method === 'catalog.getSection' && params.section_id === 'sec_bib') {
+      return {
+        section: {
+          subsections: [
+            { id: 'sec_hist', title: 'История просмотра', icon: 'history' }
+          ]
+        }
+      };
+    }
+    if (method === 'catalog.getSection' && params.section_id === 'sec_hist') {
+      return {
+        videos: [
+          { id: 901, owner_id: -555, title: 'Досмотренное шоу из Истории', duration: 2400, viewed_duration: 2400, width: 1920, height: 1080, date: now - 1000, track_code: 'tc_hist' }
+        ],
+        groups: [{ id: 555, name: 'История Канал' }]
+      };
+    }
+    if (method === 'catalog.getSectionBlocksLinks') {
+      return {
+        blocks: [
+          { block_id: 'b_all', title: 'Все' },
+          { block_id: 'b_cw', title: 'Продолжить просмотр' }
+        ],
+        first_block_data: { videos: [] }
+      };
+    }
+    if (method === 'catalog.getBlockItems') {
+      return {
+        videos: [
+          { id: 902, owner_id: -666, title: 'Недосмотренное из Продолжить', duration: 3600, viewed_duration: 600, width: 1920, height: 1080, date: now - 500 }
+        ],
+        groups: [{ id: 666, name: 'CW Канал' }]
+      };
+    }
+    return 1;
+  };
+
+  const fullHistory = await api.getServerWatchHistory(40);
+  assert.equal(fullHistory.length, 2, 'Full server watch history must combine Библиотека -> История просмотра and Продолжить просмотр');
+  assert.equal(fullHistory[0].id, '-555_901');
+  assert.equal(fullHistory[1].id, '-666_902');
+
+  const okStarted = await api.reportVideoStarted('-555_901');
+  assert.equal(okStarted, true);
+  assert.deepEqual(
+    sentCalls.find(c => c.method === 'video.addViewingHistoryRecord'),
+    { method: 'video.addViewingHistoryRecord', params: { video_id: '-555_901' } }
+  );
+
+  // Segments shorter than 30s must be ignored; >= 30s sent as "start-end"
+  const okShort = await api.reportWatchSegments('-555_901', [{ start: 0, end: 15 }], 'tc_hist');
+  assert.equal(okShort, false, 'Segments < 30s must not be dispatched to video.viewSegments');
+
+  const okLong = await api.reportWatchSegments('-555_901', [{ start: 0, end: 45 }, { start: 100, end: 185 }], 'tc_hist');
+  assert.equal(okLong, true);
+  assert.deepEqual(
+    sentCalls.find(c => c.method === 'video.viewSegments'),
+    {
+      method: 'video.viewSegments',
+      params: { owner_id: -555, video_id: 901, ranges: '0-45,100-185', track_code: 'tc_hist' }
+    }
+  );
+
+  const okRemoved = await api.removeFromServerHistory('-555_901');
+  assert.equal(okRemoved, true);
+  assert.deepEqual(
+    sentCalls.find(c => c.method === 'video.removeViewingHistoryRecords'),
+    { method: 'video.removeViewingHistoryRecords', params: { video_ids: '-555_901' } }
+  );
 });

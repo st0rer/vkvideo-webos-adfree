@@ -18,6 +18,12 @@ class VKApi {
     this._groupsCacheToken = null;
     this._groupsCacheMethod = null;
     this._groupsInFlight = null;
+    this._faveCache = null;
+    this._faveCacheTime = 0;
+    this._faveCacheToken = null;
+    this._anonymTokenPromise = null;
+    this._categoryCache = new Map();
+    this._trendingCache = new Map();
   }
 
   isAuthorized() {
@@ -28,8 +34,16 @@ class VKApi {
     this.userToken = token;
     this._groupsCache = null;
     this._groupsInFlight = null;
+    this._faveCache = null;
     this._smartTvContextCache = null;
+    this._smartTvContextHasFullHistory = false;
     this._smartTvMainSectionId = null;
+    this._smartTvLibSectionId = null;
+    this._smartTvHistSectionId = null;
+    this._smartTvAllBlockId = null;
+    this._smartTvAllNextFrom = null;
+    this._smartTvAllExhausted = false;
+    this._trendingCache.clear();
     try {
       localStorage.setItem('vk_user_token', token);
     } catch (e) {
@@ -41,8 +55,16 @@ class VKApi {
     this.userToken = null;
     this._groupsCache = null;
     this._groupsInFlight = null;
+    this._faveCache = null;
     this._smartTvContextCache = null;
+    this._smartTvContextHasFullHistory = false;
     this._smartTvMainSectionId = null;
+    this._smartTvLibSectionId = null;
+    this._smartTvHistSectionId = null;
+    this._smartTvAllBlockId = null;
+    this._smartTvAllNextFrom = null;
+    this._smartTvAllExhausted = false;
+    this._trendingCache.clear();
     try {
       localStorage.removeItem('vk_user_token');
       localStorage.removeItem('vk_user_info');
@@ -91,6 +113,36 @@ class VKApi {
     return this._groupsInFlight;
   }
 
+  async getCachedFavePages() {
+    if (!this.isAuthorized()) return { items: [] };
+    const now = Date.now();
+    if (
+      this._faveCache &&
+      this._faveCacheToken === this.userToken &&
+      this._faveCacheMethod === this.callMethod &&
+      (now - (this._faveCacheTime || 0) < 60000)
+    ) {
+      return this._faveCache;
+    }
+    const tokenSnap = this.userToken;
+    const methodSnap = this.callMethod;
+    try {
+      const resp = await this.callMethod('fave.getPages', {
+        type: 'groups',
+        count: 50
+      }).catch(() => ({ items: [] }));
+      if (this.userToken === tokenSnap) {
+        this._faveCache = resp || { items: [] };
+        this._faveCacheTime = Date.now();
+        this._faveCacheToken = tokenSnap;
+        this._faveCacheMethod = methodSnap;
+      }
+      return resp || { items: [] };
+    } catch (e) {
+      return { items: [] };
+    }
+  }
+
   async getValidToken() {
     if (this.userToken) return this.userToken;
 
@@ -102,21 +154,30 @@ class VKApi {
       return this.cachedAnonymToken;
     }
 
-    // Otherwise, fetch a fresh anonymous web token from VK
-    try {
-      const data = await this.fetchAnonymousToken();
-      if (data && data.token) {
-        this.cachedAnonymToken = data.token;
-        localStorage.setItem('vk_anonym_token', data.token);
-        if (data.expiry) {
-          localStorage.setItem('vk_anonym_expiry', data.expiry.toString());
-        }
-        return data.token;
-      }
-    } catch (e) {
-      console.warn('[VKApi] Failed to fetch anonymous token, falling back to public feed:', e);
+    // Deduplicate concurrent anonymous token fetches when firing parallel requests
+    if (this._anonymTokenPromise) {
+      return this._anonymTokenPromise;
     }
-    return null;
+
+    this._anonymTokenPromise = (async () => {
+      try {
+        const data = await this.fetchAnonymousToken();
+        if (data && data.token) {
+          this.cachedAnonymToken = data.token;
+          localStorage.setItem('vk_anonym_token', data.token);
+          if (data.expiry) {
+            localStorage.setItem('vk_anonym_expiry', data.expiry.toString());
+          }
+          return data.token;
+        }
+      } catch (e) {
+        console.warn('[VKApi] Failed to fetch anonymous token, falling back to public feed:', e);
+      } finally {
+        this._anonymTokenPromise = null;
+      }
+      return null;
+    })();
+    return this._anonymTokenPromise;
   }
 
   async fetchAnonymousToken() {
@@ -400,6 +461,7 @@ class VKApi {
       author: authorName || '',
       isLive: item.live === 2 || Boolean(item.is_live),
       maxQuality: maxQuality,
+      trackCode: item.track_code || '',
       thumbnail: this.getBestThumbnail(item),
       streams: streamSources
     };
@@ -494,6 +556,7 @@ class VKApi {
             author: dominantChannel.author,
             duration: this.formatDuration(v.duration),
             views: this.formatViews(v.views || 0),
+            viewsCount: Number(v.views) || 0,
             thumbnail: this.getBestThumbnail(v),
             date: v.date || null,
             is4K: Boolean(has4k),
@@ -1054,6 +1117,12 @@ class VKApi {
    * Get Trending / Popular Catalog (Live Dynamic Aggregation with Zero Dummy Data)
    */
   async getTrending(count = 32, offset = 0) {
+    const cacheKey = `${this.isAuthorized() ? 'auth' : 'guest'}_${count}_${offset}`;
+    const cached = this._trendingCache.get(cacheKey);
+    if (cached && cached.method === this.callMethod && (Date.now() - cached.time < 60000)) {
+      return cached.items;
+    }
+
     if (this.isAuthorized()) {
       try {
         const resp = await this.callMethod('video.getCatalog', {
@@ -1072,15 +1141,18 @@ class VKApi {
         const filtered = items
           .filter(item => this.isPlayableFullVideo(item))
           .map(item => this.formatVideoItem(item));
-        if (filtered.length > 0) return filtered;
+        if (filtered.length > 0) {
+          this._trendingCache.set(cacheKey, { items: filtered, time: Date.now(), method: this.callMethod });
+          return filtered;
+        }
       } catch (e) {
         console.warn('[VKApi] getCatalog failed, trying direct channels:', e);
       }
     }
 
-    // Dynamic aggregation from premier popular channels with verified streams
+    // Dynamic aggregation from premier popular channels with verified streams (capped at 10 channels for snappy load)
     try {
-      const topGroups = this.getPremierPopularChannels();
+      const topGroups = this.getPremierPopularChannels().slice(0, 10);
 
       const groupPromises = topGroups.map(async g => {
         try {
@@ -1133,6 +1205,7 @@ class VKApi {
 
       if (dynamicVideos.length >= 6) {
         dynamicVideos.sort((a, b) => (Number(b.date) || 0) - (Number(a.date) || 0));
+        this._trendingCache.set(cacheKey, { items: dynamicVideos, time: Date.now(), method: this.callMethod });
         return dynamicVideos;
       }
     } catch (e) {
@@ -1144,37 +1217,54 @@ class VKApi {
   }
 
   /**
-   * Get Videos for a Specific Category (Always 100% Real Videos and Previews)
+   * Get Videos for a Specific Category (Parallelized & Cached for Instant Opening)
    */
   async getCategory(categoryId) {
+    const cached = this._categoryCache.get(categoryId);
+    if (cached && cached.method === this.callMethod && (Date.now() - cached.time < 90000)) {
+      return cached.items;
+    }
+
     const mapping = this.getCategoryMapping();
     const channels = mapping[categoryId] || [];
 
     if (channels.length > 0) {
-      const categoryVideos = [];
-      for (const ch of channels) {
+      const channelLists = await Promise.all(channels.map(async (ch) => {
         try {
           const resp = await this.callMethod('video.get', {
             owner_id: ch.id,
             count: 20,
             extended: 1
           });
+          const list = [];
           if (resp && resp.items) {
             for (const item of resp.items) {
               if (this.isPlayableFullVideo(item, 240)) {
-                categoryVideos.push({
+                list.push({
                   ...this.formatVideoItem(item),
                   author: ch.name
                 });
               }
             }
           }
+          return list;
         } catch (err) {
           console.warn(`[VKApi] Error fetching category channel ${ch.name}:`, err);
+          return [];
+        }
+      }));
+
+      // Round-robin interleave across channels so category isn't dominated by 1 channel
+      const categoryVideos = [];
+      const maxLen = Math.max(...channelLists.map(l => l.length), 0);
+      for (let i = 0; i < maxLen; i++) {
+        for (const l of channelLists) {
+          if (l[i]) categoryVideos.push(l[i]);
         }
       }
 
       if (categoryVideos.length > 0) {
+        this._categoryCache.set(categoryId, { items: categoryVideos, time: Date.now(), method: this.callMethod });
         return categoryVideos;
       }
     }
@@ -1280,60 +1370,8 @@ class VKApi {
     return false;
   }
 
-  /**
-   * Extract meaningful semantic search seeds from user watch history
-   */
-  extractRecommendationSeeds(localHistory = []) {
-    const seeds = [];
-    const seen = new Set();
-
-    const addSeed = (text) => {
-      if (!text) return;
-      let clean = text.replace(/#\d+/g, '')
-                      .replace(/\([^)]*\)/g, '')
-                      .replace(/\b(202[0-9]|сезон\s*\d+|выпуск\s*\d+)\b/gi, '')
-                      .trim();
-      if (clean.length >= 4 && clean.length <= 40) {
-        const lower = clean.toLowerCase();
-        if (!seen.has(lower) && !lower.includes('доклад') && !lower.includes('видео')) {
-          seen.add(lower);
-          seeds.push(clean);
-        }
-      }
-    };
-
-    for (const h of localHistory) {
-      if (!h) continue;
-      if (h.title) {
-        const t = h.title.trim();
-        const parts = t.split(/[|—:\/«»]/).map(s => s.trim()).filter(s => s.length >= 3);
-        
-        if (parts.length > 0) {
-          addSeed(parts[0]);
-        }
-        if (parts.length > 1) {
-          addSeed(parts[1]);
-        }
-      }
-
-      if (h.author && typeof h.author === 'string') {
-        const a = h.author.trim();
-        const aLower = a.toLowerCase();
-        if (a.length >= 4 && a.length <= 35 && !aLower.includes('vk') && !aLower.includes('видео') && !aLower.includes('video')) {
-          addSeed(a);
-        }
-      }
-
-      if (seeds.length >= 20) break;
-    }
-    return seeds;
-  }
-
-  /**
-   * Compute genre and creator affinity scores from user watch history, subscriptions, server feed and fave pages
-   */
-  analyzeUserPreferences(localHistory = [], userChannels = [], serverFeedVideos = [], favePages = []) {
-    const GENRE_POOLS = {
+  getGenrePools() {
+    return {
       comedy: {
         name: 'Шоу и комедия',
         keywords: [
@@ -1366,19 +1404,183 @@ class VKApi {
         channels: [-237581709, -184206533]
       }
     };
+  }
+
+  getEntertainmentStopWords() {
+    return [
+      'администрация', 'муниципал', 'оханск', 'мбоу', 'сош', 'дума',
+      'орган власти', 'госуслуг', 'подслушано', 'объявлен', 'барахолк',
+      'детский сад', 'поликлиника', 'больница', 'жкх', 'суд', 'новости', 'газета',
+      'wildberries', 'ozon', 'lamoda', 'wb', 'находки', 'aliexpress',
+      'маникюр', 'ногти', 'прически', 'макияж',
+      'доставка', 'суши', 'роллы', 'кафе', 'торт', 'клубника',
+      'цветы', 'букет',
+      'дизайн интерьер', 'интерьер и декор',
+      'выкройки', 'пошив', 'аренда', 'мебели', 'обои', 'финунивер', 'нсо '
+    ];
+  }
+
+  isEntertainmentChannel(g) {
+    if (!g) return false;
+    const name = (g.name || '').toLowerCase();
+    const act = (g.activity || '').toLowerCase();
+    const stopWords = this.getEntertainmentStopWords();
+    for (const sw of stopWords) {
+      if (name.includes(sw) || act.includes(sw)) return false;
+    }
+    return true;
+  }
+
+  parseViewsCount(videoOrStr) {
+    if (videoOrStr && typeof videoOrStr === 'object') {
+      if (typeof videoOrStr.viewsCount === 'number' && !isNaN(videoOrStr.viewsCount)) {
+        return Math.max(0, videoOrStr.viewsCount);
+      }
+      return this.parseViewsCount(videoOrStr.views);
+    }
+    if (typeof videoOrStr === 'number') {
+      return isNaN(videoOrStr) ? 0 : Math.max(0, videoOrStr);
+    }
+    if (!videoOrStr) return 0;
+    const raw = String(videoOrStr).trim().toLowerCase();
+    const match = raw.match(/(\d+(?:[.,]\d+)?)/);
+    if (!match) return 0;
+    const num = parseFloat(match[1].replace(',', '.'));
+    if (isNaN(num)) return 0;
+    if (raw.includes('млн')) return Math.round(num * 1000000);
+    if (raw.includes('тыс')) return Math.round(num * 1000);
+    return Math.round(num);
+  }
+
+  computeFreshnessFactor(timestampSec, nowSec = Math.floor(Date.now() / 1000)) {
+    const ageDays = timestampSec ? Math.max(0, (nowSec - Number(timestampSec)) / 86400) : 30;
+    return 1 / (1 + ageDays / 45);
+  }
+
+  getHistoryEngagementWeight(videoId, watchProgress = {}, viewedDuration = 0, rawDuration = 0) {
+    const p = (videoId && watchProgress && typeof watchProgress === 'object') ? watchProgress[videoId] : null;
+    if (p) {
+      const pct = Number(p.percent) || 0;
+      const cur = Number(p.currentTime) || 0;
+      const dur = Number(p.duration) || 0;
+      if (dur > 60 && cur < 60 && pct < 15) return 0.1;
+      if (pct >= 70 || cur >= 600) return 1.25;
+      if (pct >= 30 || cur >= 180) return 1.0;
+      return 0.65;
+    }
+    if (rawDuration > 60 && viewedDuration > 0) {
+      const pct = (viewedDuration / rawDuration) * 100;
+      if (viewedDuration < 60 && pct < 15) return 0.1;
+      if (pct >= 70 || viewedDuration >= 600) return 1.25;
+    }
+    return 1.0;
+  }
+
+  filterEngagedHistory(history = [], watchProgress = {}) {
+    if (!Array.isArray(history) || history.length === 0) return [];
+    const engaged = history.filter(h => {
+      if (!h || !h.id) return false;
+      return this.getHistoryEngagementWeight(h.id, watchProgress, h.viewedDuration || 0, h.rawDuration || 0) >= 0.4;
+    });
+    return engaged.length > 0 ? engaged : history.slice(0, 3);
+  }
+
+  computeWatchChannelWeights(history = [], watchProgress = {}) {
+    const weights = {};
+    if (!Array.isArray(history)) return weights;
+    for (const h of history) {
+      if (!h || !h.id) continue;
+      const ownerId = parseInt(String(h.id).split('_')[0], 10);
+      if (!ownerId) continue;
+      const w = this.getHistoryEngagementWeight(h.id, watchProgress, h.viewedDuration || 0, h.rawDuration || 0);
+      weights[ownerId] = (weights[ownerId] || 0) + w;
+    }
+    return weights;
+  }
+
+  rankUserChannels(channels = [], history = [], watchProgress = {}, favePages = []) {
+    const watchWeights = this.computeWatchChannelWeights(history, watchProgress);
+    const faveIds = new Set((favePages || []).map(p => -Math.abs((p && (p.group || p).id) || 0)));
+    return [...channels].sort((a, b) => {
+      const ownerA = -Math.abs(a.id);
+      const ownerB = -Math.abs(b.id);
+      const scoreA = (watchWeights[ownerA] || 0) * 100 + (faveIds.has(ownerA) ? 80 : 0) + (a.verified ? 60 : 0) + (a.members_count > 0 ? Math.log10(a.members_count) * 20 : 0);
+      const scoreB = (watchWeights[ownerB] || 0) * 100 + (faveIds.has(ownerB) ? 80 : 0) + (b.verified ? 60 : 0) + (b.members_count > 0 ? Math.log10(b.members_count) * 20 : 0);
+      return scoreB - scoreA;
+    });
+  }
+
+  /**
+   * Extract meaningful semantic search seeds from user watch history
+   */
+  extractRecommendationSeeds(localHistory = [], watchProgress = {}) {
+    const engagedHistory = this.filterEngagedHistory(localHistory, watchProgress);
+    const seeds = [];
+    const seen = new Set();
+
+    const addSeed = (text) => {
+      if (!text) return;
+      let clean = text.replace(/#\d+/g, '')
+                      .replace(/\([^)]*\)/g, '')
+                      .replace(/\b(202[0-9]|сезон\s*\d+|выпуск\s*\d+|серия\s*\d+)\b/gi, '')
+                      .trim();
+      if (clean.length >= 4 && clean.length <= 40) {
+        const lower = clean.toLowerCase();
+        if (!seen.has(lower) && !lower.includes('доклад') && !lower.includes('видео') && !/^(выпуск|серия|тизер|трейлер)$/i.test(lower)) {
+          seen.add(lower);
+          seeds.push(clean);
+        }
+      }
+    };
+
+    for (const h of engagedHistory) {
+      if (!h) continue;
+      if (h.title) {
+        const t = h.title.trim();
+        const parts = t.split(/[|—:\/«»]/).map(s => s.trim()).filter(s => s.length >= 3);
+        
+        if (parts.length > 0) {
+          addSeed(parts[0]);
+        }
+        if (parts.length > 1) {
+          addSeed(parts[1]);
+        }
+      }
+
+      if (h.author && typeof h.author === 'string') {
+        const a = h.author.trim();
+        const aLower = a.toLowerCase();
+        if (a.length >= 4 && a.length <= 35 && !aLower.includes('vk') && !aLower.includes('видео') && !aLower.includes('video')) {
+          addSeed(a);
+        }
+      }
+
+      if (seeds.length >= 20) break;
+    }
+    return seeds;
+  }
+
+  /**
+   * Compute genre and creator affinity scores from user watch history, subscriptions, server feed and fave pages
+   */
+  analyzeUserPreferences(localHistory = [], userChannels = [], serverFeedVideos = [], favePages = [], watchProgress = {}) {
+    const GENRE_POOLS = this.getGenrePools();
+    const engagedHistory = this.filterEngagedHistory(localHistory, watchProgress);
 
     const scores = {
-      comedy: 5,
-      cinema: 3,
-      tech: 2,
+      comedy: 1,
+      cinema: 1,
+      tech: 1,
       gaming: 1,
       nature_4k: 1
     };
 
-    // 1. Score from watch history (heavily weighted towards recent watches)
-    localHistory.forEach((h, idx) => {
+    // 1. Score from watch history (weighted by recency and completion depth)
+    engagedHistory.forEach((h, idx) => {
       if (!h) return;
-      const weight = Math.max(1.0 - idx * 0.1, 0.2);
+      const recencyWeight = Math.max(1.0 - idx * 0.1, 0.2);
+      const depthWeight = this.getHistoryEngagementWeight(h.id, watchProgress, h.viewedDuration || 0, h.rawDuration || 0);
+      const weight = recencyWeight * depthWeight;
       const text = `${h.title || ''} ${h.author || ''}`.toLowerCase();
       const ownerId = h.id ? parseInt(h.id.split('_')[0], 10) : 0;
 
@@ -1552,6 +1754,7 @@ class VKApi {
 
       formatted.rawDuration = Number(v.duration) || 0;
       formatted.viewedDuration = Number(v.viewed_duration) || 0;
+      if (v.track_code) formatted.trackCode = v.track_code;
       out.push(formatted);
     }
     return out;
@@ -1566,10 +1769,12 @@ class VKApi {
     if (!this.isAuthorized()) return empty;
 
     const nowMs = Date.now();
+    const needsFullHistory = historyLimit > 20;
     if (
       !forceRefresh &&
       this._smartTvContextCache &&
       this._smartTvContextToken === this.userToken &&
+      (!needsFullHistory || this._smartTvContextHasFullHistory) &&
       (nowMs - (this._smartTvContextCacheTime || 0) < 90000)
     ) {
       return this._smartTvContextCache;
@@ -1578,6 +1783,9 @@ class VKApi {
     try {
       let mainSectionId = this._smartTvMainSectionId && this._smartTvContextToken === this.userToken
         ? this._smartTvMainSectionId
+        : null;
+      let libSectionId = this._smartTvLibSectionId && this._smartTvContextToken === this.userToken
+        ? this._smartTvLibSectionId
         : null;
 
       if (!mainSectionId) {
@@ -1595,13 +1803,51 @@ class VKApi {
         if (!mainSec || !mainSec.id) return empty;
         mainSectionId = mainSec.id;
         this._smartTvMainSectionId = mainSectionId;
+
+        const libSec = sections.find(s => s && (s.icon === 'my' || s.title === 'Библиотека'));
+        libSectionId = libSec && libSec.id ? libSec.id : null;
+        this._smartTvLibSectionId = libSectionId;
+        this._smartTvHistSectionId = null;
       }
 
-      let linksResp = await this.callMethod('catalog.getSectionBlocksLinks', {
-        section_id: mainSectionId,
-        need_first_block_data: 1,
-        count: 20
-      }).catch(() => null);
+      const fetchFullServerHistorySection = async () => {
+        if (!needsFullHistory || !libSectionId) return [];
+        try {
+          let histSecId = this._smartTvHistSectionId && this._smartTvContextToken === this.userToken
+            ? this._smartTvHistSectionId
+            : null;
+          if (!histSecId) {
+            const libResp = await this.callMethod('catalog.getSection', {
+              section_id: libSectionId,
+              need_blocks: 1
+            }).catch(() => null);
+            const subs = (libResp && libResp.section && Array.isArray(libResp.section.subsections))
+              ? libResp.section.subsections
+              : [];
+            const histSub = subs.find(s => s && (s.icon === 'history' || (typeof s.title === 'string' && s.title.toLowerCase().includes('история'))));
+            histSecId = histSub && histSub.id ? histSub.id : null;
+            this._smartTvHistSectionId = histSecId;
+          }
+          if (!histSecId) return [];
+          const histResp = await this.callMethod('catalog.getSection', {
+            section_id: histSecId,
+            need_blocks: 1
+          }).catch(() => null);
+          if (histResp && Array.isArray(histResp.videos)) {
+            return this.formatCatalogVideos(histResp.videos, histResp.groups || [], histResp.profiles || [], 120);
+          }
+        } catch (e) {}
+        return [];
+      };
+
+      const [linksResp, fullHistoryItems] = await Promise.all([
+        this.callMethod('catalog.getSectionBlocksLinks', {
+          section_id: mainSectionId,
+          need_first_block_data: 1,
+          count: 20
+        }).catch(() => null),
+        fetchFullServerHistorySection()
+      ]);
 
       if (!linksResp) {
         this._smartTvMainSectionId = null;
@@ -1613,14 +1859,28 @@ class VKApi {
       const fbd = linksResp.first_block_data;
       if (fbd && Array.isArray(fbd.videos)) {
         personalFeedVideos = this.formatCatalogVideos(fbd.videos, fbd.groups || [], fbd.profiles || [], 180)
-          .map(v => ({ ...v, isRecommended: true }));
+          .map(v => ({ ...v, isRecommended: true, isPersonalFeed: true }));
       }
 
-      // 2. Server-side Watch History ("Продолжить просмотр" block)
+      // 2. Server-side Watch History ("История просмотра" + "Продолжить просмотр" block) & save "Все" block cursor
       const blocks = Array.isArray(linksResp.blocks) ? linksResp.blocks : [];
+      const allBlock = blocks.find(b => b && typeof b.title === 'string' && b.title.trim().toLowerCase() === 'все') || blocks[0];
+      this._smartTvAllBlockId = (allBlock && allBlock.block_id) ? allBlock.block_id : null;
+      this._smartTvAllNextFrom = (fbd && fbd.next_from) || (allBlock && allBlock.next_from) || null;
       const cwBlock = blocks.find(b => b && typeof b.title === 'string' && b.title.toLowerCase().includes('продолжить')) || blocks[1];
 
       let watchHistory = [];
+      const seenHistIds = new Set();
+      const pushHistItem = (item) => {
+        if (item && item.id && !seenHistIds.has(item.id)) {
+          seenHistIds.add(item.id);
+          watchHistory.push(item);
+        }
+      };
+      for (const hItem of fullHistoryItems) {
+        pushHistItem(hItem);
+      }
+
       const serverProgress = {};
 
       if (cwBlock && cwBlock.block_id) {
@@ -1629,7 +1889,9 @@ class VKApi {
         }).catch(() => null);
 
         if (cwResp && Array.isArray(cwResp.videos)) {
-          watchHistory.push(...this.formatCatalogVideos(cwResp.videos, cwResp.groups || [], cwResp.profiles || [], 120));
+          for (const item of this.formatCatalogVideos(cwResp.videos, cwResp.groups || [], cwResp.profiles || [], 120)) {
+            pushHistItem(item);
+          }
 
           const nextFrom = cwResp.block && cwResp.block.next_from;
           if (historyLimit > 20 && nextFrom) {
@@ -1638,12 +1900,8 @@ class VKApi {
               start_from: nextFrom
             }).catch(() => null);
             if (cwResp2 && Array.isArray(cwResp2.videos)) {
-              const seenIds = new Set(watchHistory.map(v => v.id));
               for (const item of this.formatCatalogVideos(cwResp2.videos, cwResp2.groups || [], cwResp2.profiles || [], 120)) {
-                if (!seenIds.has(item.id)) {
-                  seenIds.add(item.id);
-                  watchHistory.push(item);
-                }
+                pushHistItem(item);
               }
             }
           }
@@ -1674,6 +1932,7 @@ class VKApi {
       this._smartTvContextCache = ctx;
       this._smartTvContextToken = this.userToken;
       this._smartTvContextCacheTime = nowMs;
+      this._smartTvContextHasFullHistory = needsFullHistory;
       return ctx;
     } catch (e) {
       console.warn('[VKApi] getSmartTVServerContext error:', e);
@@ -1687,6 +1946,119 @@ class VKApi {
   async getServerWatchHistory(limit = 40) {
     const ctx = await this.getSmartTVServerContext(false, limit);
     return (ctx && Array.isArray(ctx.watchHistory)) ? ctx.watchHistory : [];
+  }
+
+  /**
+   * Record a video play into the user's cross-device VK Video server "История просмотра"
+   * using video.addViewingHistoryRecord (verified live on Smart TV API).
+   */
+  async reportVideoStarted(videoId) {
+    if (!this.isAuthorized() || !videoId) return false;
+    const cleanId = String(videoId).replace('video', '').trim();
+    if (!cleanId.includes('_')) return false;
+    try {
+      const resp = await this.callMethod('video.addViewingHistoryRecord', {
+        video_id: cleanId
+      });
+      this._smartTvContextCache = null;
+      this._smartTvContextHasFullHistory = false;
+      return resp === 1 || Boolean(resp);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /**
+   * Remove one or more videos from the user's VK Video server "История просмотра".
+   */
+  async removeFromServerHistory(videoIds) {
+    if (!this.isAuthorized() || !videoIds) return false;
+    const idsStr = Array.isArray(videoIds)
+      ? videoIds.map(id => String(id).replace('video', '').trim()).filter(Boolean).join(',')
+      : String(videoIds).replace('video', '').trim();
+    if (!idsStr) return false;
+    try {
+      const resp = await this.callMethod('video.removeViewingHistoryRecords', {
+        video_ids: idsStr
+      });
+      this._smartTvContextCache = null;
+      this._smartTvContextHasFullHistory = false;
+      return resp === 1 || Boolean(resp);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /**
+   * Report genuinely watched playback intervals (>= 30s) to VK server via video.viewSegments
+   * for recommendation tuning & view stats.
+   */
+  async reportWatchSegments(videoId, segments = [], trackCode = '') {
+    if (!this.isAuthorized() || !videoId) return false;
+    const cleanId = String(videoId).replace('video', '').trim();
+    const parts = cleanId.split('_');
+    if (parts.length !== 2) return false;
+    const ownerId = parseInt(parts[0], 10);
+    const vid = parseInt(parts[1], 10);
+    if (!ownerId || !vid || isNaN(ownerId) || isNaN(vid)) return false;
+
+    let rangesStr = '';
+    if (typeof segments === 'string') {
+      rangesStr = segments.trim();
+    } else if (Array.isArray(segments)) {
+      rangesStr = segments
+        .map(s => {
+          const start = Math.max(0, Math.floor(Number(s && s.start) || 0));
+          const end = Math.max(0, Math.floor(Number(s && s.end) || 0));
+          return (end - start >= 30) ? `${start}-${end}` : '';
+        })
+        .filter(Boolean)
+        .join(',');
+    }
+    if (!rangesStr) return false;
+
+    try {
+      const params = {
+        owner_id: ownerId,
+        video_id: vid,
+        ranges: rangesStr
+      };
+      if (trackCode) params.track_code = trackCode;
+      const resp = await this.callMethod('video.viewSegments', params);
+      return resp === 1;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /**
+   * Fetch next page of server-side personal feed ("Все" block) during infinite scroll
+   */
+  async getMoreServerPersonalFeed() {
+    if (!this.isAuthorized() || !this._smartTvAllBlockId) return [];
+    if (this._smartTvAllExhausted) return [];
+
+    try {
+      const params = { block_id: this._smartTvAllBlockId };
+      if (this._smartTvAllNextFrom) {
+        params.start_from = this._smartTvAllNextFrom;
+      }
+      const resp = await this.callMethod('catalog.getBlockItems', params).catch(() => null);
+      if (!resp || !Array.isArray(resp.videos) || resp.videos.length === 0) {
+        this._smartTvAllExhausted = true;
+        return [];
+      }
+      const nextCursor = resp.block && resp.block.next_from;
+      if (nextCursor && nextCursor !== this._smartTvAllNextFrom) {
+        this._smartTvAllNextFrom = nextCursor;
+      } else {
+        this._smartTvAllExhausted = true;
+      }
+      return this.formatCatalogVideos(resp.videos, resp.groups || [], resp.profiles || [], 180)
+        .map(v => ({ ...v, isRecommended: true, isPersonalFeed: true }));
+    } catch (e) {
+      return [];
+    }
   }
 
   /**
@@ -1806,29 +2178,45 @@ class VKApi {
         }
       }
 
-      // 1. Analyze genre preferences with server signals
-      const genreProfile = this.analyzeUserPreferences(localHistory, userChannels, serverFeedVideos, favePages);
+      // 1. Analyze genre preferences with server signals & depth-filtered engaged history
+      const engagedHistory = this.filterEngagedHistory(localHistory, watchProgress);
+      const genreProfile = this.analyzeUserPreferences(engagedHistory, userChannels, serverFeedVideos, favePages, watchProgress);
       
-      // 2. Extract seeds from history items
-      const seeds = this.extractRecommendationSeeds(localHistory);
+      // 2. Extract seeds from engaged history items (ignoring brief accidental clicks)
+      const seeds = this.extractRecommendationSeeds(engagedHistory, watchProgress);
 
-      // 3. Parallel fetch: Native VK Video Discover + Premier creator channels + Semantic searches on user seeds
-      const discoverPromise = this.getVideoDiscoverRecommendations(localHistory, excludedIds, 8, 2).catch(() => []);
+      // 3. Parallel fetch: Native VK Video Discover + Genre/Premier creator channels + Semantic searches on user seeds
+      const discoverPromise = this.getVideoDiscoverRecommendations(engagedHistory, excludedIds, 8, 2).catch(() => []);
 
-      // A. Top Premier Popular Channels (Ida Galich, Shastun, Vpiska, Azamat, Natalnaya Karta, Minaev Live, etc.)
+      // A. Balanced mix of user's dominant genre lookalikes + Premier Popular Channels (avoiding comedy crowding out tech/cinema)
       const premierChannels = this.getPremierPopularChannels();
       const targetChannels = [];
       const addedChannelIds = new Set();
+      const topGenres = genreProfile.slice(0, 3);
 
+      // Reserve up to 3 slots for channels from the user's actual top genres
+      for (const g of topGenres) {
+        for (const chId of g.channels) {
+          if (!userGroupIds.has(chId) && !addedChannelIds.has(chId)) {
+            addedChannelIds.add(chId);
+            const matchedPremier = premierChannels.find(p => p.id === chId);
+            targetChannels.push({ id: chId, name: matchedPremier ? matchedPremier.name : '' });
+            if (targetChannels.length >= 3) break;
+          }
+        }
+        if (targetChannels.length >= 3) break;
+      }
+
+      // Fill remaining slots with top premier popular channels
       for (const p of premierChannels) {
         if (!userGroupIds.has(p.id) && !addedChannelIds.has(p.id)) {
           addedChannelIds.add(p.id);
           targetChannels.push(p);
+          if (targetChannels.length >= 12) break;
         }
       }
 
-      // Merge lookalike channels for user-specific top genres
-      const topGenres = genreProfile.slice(0, 3);
+      // Append remaining genre lookalikes if slots remain
       for (const g of topGenres) {
         for (const chId of g.channels) {
           if (!userGroupIds.has(chId) && !addedChannelIds.has(chId)) {
@@ -1914,15 +2302,19 @@ class VKApi {
       }
 
       // 4. Hybrid Scoring for true relevance (No flat destructive date sort)
+      const GENRE_POOLS = this.getGenrePools();
       const faveOwnerIds = new Set((favePages || []).map(p => -Math.abs((p.group || p).id || 0)));
       const premierOwnerIds = new Set(premierChannels.map(c => c.id));
-      const topKeywords = topGenres.flatMap(g => g.key === 'comedy' ? ['шоу', 'вопрос', 'галич', 'шастун', 'вписка', 'карта', 'юмор', 'чбд', 'большое'] : []);
+      const topKeywords = Array.from(new Set(
+        topGenres.slice(0, 2).flatMap(g => (GENRE_POOLS[g.key] && GENRE_POOLS[g.key].keywords) ? GENRE_POOLS[g.key].keywords.slice(0, 12) : [])
+      ));
 
       const allCandidates = [...discoverList, ...serverNewsfeedList, ...seedList, ...premierList];
       const scored = allCandidates.map(v => {
         let score = 50;
         const ownerId = parseInt((v.id || '').split('_')[0], 10);
         if (v.isDiscover) score += 45;
+        if (v.isPersonalFeed) score += 35;
         if (faveOwnerIds.has(ownerId)) score += 40;
         if (userGroupIds.has(ownerId)) score += 30;
         if (premierOwnerIds.has(ownerId)) score += 35;
@@ -1932,18 +2324,17 @@ class VKApi {
           if (text.includes(kw)) { score += 15; break; }
         }
 
-        const viewsNum = typeof v.views === 'number' ? v.views : (parseInt(String(v.views).replace(/\D/g, ''), 10) || 0);
+        const viewsNum = this.parseViewsCount(v);
         if (viewsNum > 500000) score += 20;
         else if (viewsNum > 100000) score += 10;
         if (v.is4K) score += 10;
 
-        // Smooth decay over 180 days half-life (preserves week-old top show premieres over random 10-minute clips)
-        const ageDays = v.date ? Math.max(0, (now - Number(v.date)) / 86400) : 30;
-        const freshnessFactor = Math.max(0.35, 1.0 - (ageDays / 240) * 0.65);
-        return { video: v, score: score * freshnessFactor };
+        // Smooth asymptotic freshness decay (preserves ordering across all timestamps without clamping)
+        const freshnessFactor = this.computeFreshnessFactor(v.date, now);
+        return { video: v, score: score * freshnessFactor, date: Number(v.date) || 0 };
       });
 
-      scored.sort((a, b) => b.score - a.score);
+      scored.sort((a, b) => (b.score - a.score) || (b.date - a.date));
 
       // Diversity enforcement: max 3 videos per channel in top shelf
       const channelCounts = {};
@@ -2457,44 +2848,21 @@ class VKApi {
     }
 
     try {
-      // 1. Fetch user channels/groups, fave pages, and SmartTV server context (watch history + personal feed) in parallel
-      const [topChannelsResp, faveResp, serverCtx] = await Promise.all([
+      // 1. Start SmartTV server context concurrently WITHOUT blocking channel fetches behind its 3 sequential hops
+      const serverCtxPromise = this.getSmartTVServerContext(false, 20)
+        .catch(() => ({ watchHistory: [], personalFeedVideos: [], serverProgress: {} }));
+
+      const [topChannelsResp, faveResp] = await Promise.all([
         this.getCachedUserGroups(150),
-        this.callMethod('fave.getPages', {
-          type: 'groups',
-          count: 50
-        }).catch(() => ({ items: [] })),
-        this.getSmartTVServerContext(false, 20).catch(() => ({ watchHistory: [], personalFeedVideos: [], serverProgress: {} }))
+        this.getCachedFavePages()
       ]);
 
-      const stopWords = [
-        'администрация', 'муниципал', 'оханск', 'мбоу', 'сош', 'дума',
-        'орган власти', 'госуслуг', 'подслушано', 'объявлен', 'барахолк',
-        'детский сад', 'поликлиника', 'больница', 'жкх', 'суд', 'новости', 'газета',
-        'wildberries', 'ozon', 'lamoda', 'wb', 'находки', 'aliexpress',
-        'маникюр', 'ногти', 'прически', 'макияж',
-        'доставка', 'суши', 'роллы', 'кафе', 'торт', 'клубника',
-        'цветы', 'букет',
-        'дизайн интерьер', 'интерьер и декор',
-        'выкройки', 'пошив', 'аренда', 'мебели', 'обои', 'финунивер', 'нсо '
-      ];
-
-      const isEntertainmentChannel = (g) => {
-        if (!g) return false;
-        const name = (g.name || '').toLowerCase();
-        const act = (g.activity || '').toLowerCase();
-        for (const sw of stopWords) {
-          if (name.includes(sw) || act.includes(sw)) return false;
-        }
-        return true;
-      };
-
       const allChannels = (topChannelsResp && topChannelsResp.items) ? topChannelsResp.items : [];
-      const entertainmentChannels = allChannels.filter(isEntertainmentChannel);
+      const entertainmentChannels = allChannels.filter(g => this.isEntertainmentChannel(g));
       const userGroupIds = new Set(allChannels.map(g => -Math.abs(g.id)));
       const favePages = (faveResp && faveResp.items) ? faveResp.items : [];
 
-      // Check user-scoped watch history and progress to boost channels user actually watches
+      // Check user-scoped watch history and progress to boost channels user actually watches immediately
       let localHistory = [];
       let watchProgress = {};
       if (Array.isArray(passedHistory)) {
@@ -2521,47 +2889,40 @@ class VKApi {
         } catch (e) {}
       }
 
-      // Merge local TV history with cross-device server history ("Продолжить просмотр")
-      const effectiveHistory = this.mergeHistories(localHistory, serverCtx.watchHistory || []);
-      this.lastServerProgress = serverCtx.serverProgress || {};
-      const effectiveProgress = { ...(serverCtx.serverProgress || {}), ...(watchProgress || {}) };
+      // Combine local history + cached server history (if already cached) without blocking on server hops
+      const cachedServerHistory = (
+        this._smartTvContextCache &&
+        this._smartTvContextToken === this.userToken &&
+        Array.isArray(this._smartTvContextCache.watchHistory)
+      ) ? this._smartTvContextCache.watchHistory : [];
+      const initialHistorySignal = this.mergeHistories(localHistory, cachedServerHistory);
 
-      const localWatchCounts = {};
-      for (const h of effectiveHistory) {
-        if (h && h.id) {
-          const ownerId = parseInt(h.id.split('_')[0], 10);
-          if (ownerId) {
-            localWatchCounts[ownerId] = (localWatchCounts[ownerId] || 0) + 1;
-          }
-        }
-      }
+      // Rank channels by watch completion weights + fave status + verified status + size
+      const rankedChannels = this.rankUserChannels(entertainmentChannels, initialHistorySignal, watchProgress, favePages);
 
-      // Rank channels: heavily boost TV & cross-device watched channels, then prioritize verified creators and member volume
-      const rankedChannels = [...entertainmentChannels].sort((a, b) => {
-        const watchA = (localWatchCounts[-a.id] || 0) * 100;
-        const watchB = (localWatchCounts[-b.id] || 0) * 100;
-        const scoreA = watchA + (a.verified ? 60 : 0) + (a.members_count > 0 ? Math.log10(a.members_count) * 20 : 0);
-        const scoreB = watchB + (b.verified ? 60 : 0) + (b.members_count > 0 ? Math.log10(b.members_count) * 20 : 0);
-        return scoreB - scoreA;
-      });
-
-      // 2. Concurrently fetch fresh full videos from top 20 channels AND smart personalized recommendations
-      // Using minDuration = 240s (4 minutes) to strictly eliminate short clips, teasers, and looping videos
-      const topChannelsToQuery = rankedChannels.slice(0, 20);
+      // 2. Fetch top 10 ranked channels in parallel WHILE SmartTV server context finishes (leaves room for discovery)
+      const topChannelsToQuery = rankedChannels.slice(0, 10);
       const channelPromises = topChannelsToQuery.map(ch =>
         this.getChannelVideos(-ch.id, 10, ch.name, 240).catch(() => [])
       );
 
-      // Smart contextual & affinity recommendations (server history + video.getVideoDiscover + personal feed + keyword seeds)
-      const recPromise = this.getSmartRecommendations(
-        userGroupIds,
-        effectiveHistory,
-        effectiveProgress,
-        rankedChannels,
-        72,
-        serverCtx.personalFeedVideos || [],
-        favePages
-      ).catch(() => []);
+      // Start recommendations once SmartTV serverCtx settles (runs in parallel with channelPromises!)
+      let resolvedServerCtx = null;
+      const recPromise = serverCtxPromise.then(serverCtx => {
+        resolvedServerCtx = serverCtx;
+        const effectiveHistory = this.mergeHistories(localHistory, serverCtx.watchHistory || []);
+        this.lastServerProgress = serverCtx.serverProgress || {};
+        const effectiveProgress = { ...(serverCtx.serverProgress || {}), ...(watchProgress || {}) };
+        return this.getSmartRecommendations(
+          userGroupIds,
+          effectiveHistory,
+          effectiveProgress,
+          rankedChannels,
+          72,
+          serverCtx.personalFeedVideos || [],
+          favePages
+        ).catch(() => []);
+      });
 
       const [channelVideosResults, similarVideos] = await Promise.all([
         Promise.all(channelPromises),
@@ -2617,38 +2978,104 @@ class VKApi {
         return true;
       };
 
-      // 3. Interleave smart recommendations evenly across the feed (strictly deduplicated by ID and title!)
-      const finalVideos = [];
+      // 3. Collect unique candidates from channel uploads + recommendations
+      const candidatePool = [];
       let simIdx = 0;
       for (let i = 0; i < effectiveChannelVideos.length; i++) {
         if (markFinalSeen(effectiveChannelVideos[i])) {
-          finalVideos.push(effectiveChannelVideos[i]);
+          candidatePool.push(effectiveChannelVideos[i]);
         }
-        if (finalVideos.length % 3 === 0) {
+        if (candidatePool.length % 3 === 0) {
           while (simIdx < similarVideos.length) {
             const candidate = similarVideos[simIdx++];
             if (markFinalSeen(candidate)) {
-              finalVideos.push(candidate);
+              candidatePool.push(candidate);
               break;
             }
           }
         }
       }
 
-      // If any similar videos remaining, append remaining unique ones at end
-      while (simIdx < similarVideos.length && finalVideos.length < count) {
+      // Append remaining unique recommendations up to target count
+      while (simIdx < similarVideos.length && candidatePool.length < count) {
         const candidate = similarVideos[simIdx++];
         if (markFinalSeen(candidate)) {
-          finalVideos.push(candidate);
+          candidatePool.push(candidate);
         }
       }
 
-      // 5. Chronological sorting for flat feed
-      finalVideos.sort((a, b) => {
-        const dateA = Number(a.date) || 0;
-        const dateB = Number(b.date) || 0;
-        return dateB - dateA;
+      // 4. Hybrid Relevance + Freshness Scoring (replaces destructive flat date sort)
+      const serverCtx = resolvedServerCtx || { watchHistory: [], personalFeedVideos: [], serverProgress: {} };
+      const effectiveHistory = this.mergeHistories(localHistory, serverCtx.watchHistory || []);
+      const effectiveProgress = { ...(serverCtx.serverProgress || {}), ...(watchProgress || {}) };
+      const watchWeights = this.computeWatchChannelWeights(effectiveHistory, effectiveProgress);
+      const faveOwnerIds = new Set((favePages || []).map(p => -Math.abs((p && (p.group || p).id) || 0)));
+      const channelQualityScore = {};
+      for (const ch of rankedChannels) {
+        const ownerKey = -Math.abs(ch.id);
+        channelQualityScore[ownerKey] = (ch.verified ? 6 : 0) + (ch.members_count > 0 ? Math.min(14, Math.log10(ch.members_count) * 2) : 0);
+      }
+
+      const GENRE_POOLS = this.getGenrePools();
+      const genreProfile = this.analyzeUserPreferences(
+        effectiveHistory,
+        rankedChannels,
+        serverCtx.personalFeedVideos || [],
+        favePages,
+        effectiveProgress
+      );
+      const topGenreKeywords = Array.from(new Set(
+        genreProfile.slice(0, 2).flatMap(g => (GENRE_POOLS[g.key] && GENRE_POOLS[g.key].keywords) ? GENRE_POOLS[g.key].keywords.slice(0, 12) : [])
+      ));
+
+      const scoredPool = candidatePool.map(v => {
+        const ownerId = parseInt(String(v.id || '').split('_')[0], 10) || 0;
+        let affinity = v.isRecommended ? 55 : 65;
+
+        if (v.isDiscover) affinity += 45;
+        if (v.isPersonalFeed) affinity += 35;
+        if (faveOwnerIds.has(ownerId)) affinity += 35;
+        if (watchWeights[ownerId]) affinity += Math.min(45, watchWeights[ownerId] * 18);
+        if (!v.isRecommended && channelQualityScore[ownerId]) {
+          affinity += channelQualityScore[ownerId];
+        }
+
+        const text = `${v.title || ''} ${v.author || ''}`.toLowerCase();
+        for (const kw of topGenreKeywords) {
+          if (text.includes(kw)) { affinity += 12; break; }
+        }
+
+        const viewsNum = this.parseViewsCount(v);
+        if (viewsNum > 500000) affinity += 18;
+        else if (viewsNum > 100000) affinity += 8;
+        if (v.is4K) affinity += 8;
+
+        const freshnessFactor = this.computeFreshnessFactor(v.date, now);
+        return {
+          video: v,
+          ownerId,
+          score: affinity * freshnessFactor,
+          date: Number(v.date) || 0
+        };
       });
+
+      scoredPool.sort((a, b) => (b.score - a.score) || (b.date - a.date));
+
+      // Apply light consecutive-channel spacing so top slots aren't dominated by one creator
+      const finalVideos = [];
+      const deferred = [];
+      let lastOwnerId = null;
+      for (const entry of scoredPool) {
+        if (entry.ownerId && entry.ownerId === lastOwnerId && deferred.length < 16) {
+          deferred.push(entry);
+          continue;
+        }
+        finalVideos.push(entry.video);
+        lastOwnerId = entry.ownerId;
+      }
+      for (const entry of deferred) {
+        finalVideos.push(entry.video);
+      }
 
       return finalVideos.slice(0, count);
     } catch (e) {
@@ -2661,10 +3088,11 @@ class VKApi {
   /**
    * Fetch Next Batch of Videos for Dynamic Endless Scrolling (Infinite Scroll)
    */
-  async getMoreSmartFeedVideos(offset = 48, count = 24, passedHistory = null, passedProgress = null) {
+  async getMoreSmartFeedVideos(offset = 48, count = 24, passedHistory = null, passedProgress = null, passedExcludedIds = null) {
     try {
       const now = Math.floor(Date.now() / 1000);
       const MAX_REC_AGE = 540 * 86400; // 1.5 years freshness
+      const initialExcluded = new Set(Array.isArray(passedExcludedIds) || passedExcludedIds instanceof Set ? passedExcludedIds : []);
 
       if (!this.isAuthorized()) {
         const trendingNext = await this.getTrending(count, offset % 100);
@@ -2675,7 +3103,7 @@ class VKApi {
           } catch (e) {}
         }
         if (guestHistory && guestHistory.length > 0) {
-          const seeds = this.extractRecommendationSeeds(guestHistory);
+          const seeds = this.extractRecommendationSeeds(guestHistory, passedProgress || {});
           const baseSeeds = seeds.length > 0 ? seeds : ['новые шоу', 'комедия', 'стендап', 'обзор', 'новости', 'технологии'];
           const sIdx = Math.floor(offset / 24) * 2;
           const nextSeeds = [
@@ -2689,27 +3117,33 @@ class VKApi {
               filters: 'long',
               sort: 0,
               extended: 1
-            }).then(resp => this.parseSearchRecommendationResponse(resp, new Set(), new Set(), 540)).catch(() => [])
+            }).then(resp => this.parseSearchRecommendationResponse(resp, new Set(), initialExcluded, 540)).catch(() => [])
           );
           const searchResults = await Promise.all(recPromises);
           const flatRecs = searchResults.flat().filter(Boolean).map(v => ({ ...v, isRecommended: true }));
           if (flatRecs.length > 0) {
             const merged = [];
+            const seenGuest = new Set(initialExcluded);
+            const pushGuest = (item) => {
+              if (!item || !item.id || seenGuest.has(item.id)) return false;
+              seenGuest.add(item.id);
+              merged.push(item);
+              return true;
+            };
             let rIdx = 0;
             for (let i = 0; i < trendingNext.length; i++) {
-              merged.push(trendingNext[i]);
-              if (i % 3 === 0 && rIdx < flatRecs.length) {
-                merged.push(flatRecs[rIdx++]);
+              pushGuest(trendingNext[i]);
+              if (i % 3 === 0) {
+                while (rIdx < flatRecs.length && !pushGuest(flatRecs[rIdx++])) {}
               }
             }
             while (rIdx < flatRecs.length && merged.length < count) {
-              merged.push(flatRecs[rIdx++]);
+              pushGuest(flatRecs[rIdx++]);
             }
-            merged.sort((a, b) => (Number(b.date) || 0) - (Number(a.date) || 0));
             return merged.slice(0, count);
           }
         }
-        return trendingNext.slice(0, count);
+        return trendingNext.filter(v => v && v.id && !initialExcluded.has(v.id)).slice(0, count);
       }
 
       // Authorized user dynamic feed
@@ -2731,46 +3165,60 @@ class VKApi {
         watchProgress = passedProgress;
       }
 
-      const [topChannelsResp, serverCtx] = await Promise.all([
+      const [topChannelsResp, faveResp, serverCtx] = await Promise.all([
         this.getCachedUserGroups(150).catch(() => ({ items: [] })),
+        this.getCachedFavePages().catch(() => ({ items: [] })),
         this.getSmartTVServerContext(false, 20).catch(() => ({ watchHistory: [], personalFeedVideos: [], serverProgress: {} }))
       ]);
 
       const effectiveHistory = this.mergeHistories(localHistory, serverCtx.watchHistory || []);
+      const effectiveProgress = { ...(serverCtx.serverProgress || {}), ...(watchProgress || {}) };
+      const engagedHistory = this.filterEngagedHistory(effectiveHistory, effectiveProgress);
+
       const allChannels = (topChannelsResp && topChannelsResp.items) ? topChannelsResp.items : [];
+      const entertainmentChannels = allChannels.filter(g => this.isEntertainmentChannel(g));
+      const favePages = (faveResp && faveResp.items) ? faveResp.items : [];
+      const rankedChannels = this.rankUserChannels(entertainmentChannels, engagedHistory, effectiveProgress, favePages);
       const userGroupIds = new Set(allChannels.map(g => -Math.abs(g.id)));
 
-      // Next tier of channels - circular wrap-around ensures genuinely infinite feed
-      const totalCh = allChannels.length;
-      let channelsBatch = [];
-      const chOffset = totalCh > 0 ? (Math.floor(offset / 12) * 6) % totalCh : 0;
+      // Next tier of ranked entertainment channels (starting past the initial top-10 batch)
+      const totalCh = rankedChannels.length;
+      const channelsBatch = [];
       if (totalCh > 0) {
+        const startIdx = totalCh > 10 ? 10 : 0;
+        const chOffset = (startIdx + Math.floor(offset / 24) * 6) % totalCh;
         for (let i = 0; i < Math.min(8, totalCh); i++) {
-          channelsBatch.push(allChannels[(chOffset + i) % totalCh]);
+          channelsBatch.push(rankedChannels[(chOffset + i) % totalCh]);
         }
       }
 
-      const videoOffset = totalCh > 0 ? (Math.floor(offset / totalCh) * 6) % 30 : 0;
+      const videoOffset = totalCh > 0 ? (Math.floor(offset / Math.max(totalCh, 1)) * 6) % 30 : 0;
       const channelPromises = channelsBatch.map(ch =>
         this.getChannelVideos(-ch.id, 6, ch.name, 240, videoOffset).catch(() => [])
       );
 
-      // Rotate deeper through cross-device server history for native video.getVideoDiscover recommendations
-      const discoverExcluded = new Set(effectiveHistory.map(h => h.id));
+      // Pull next page of VK SmartTV algorithmic "Все" feed during deep scrolling
+      const serverPersonalPromise = this.getMoreServerPersonalFeed().catch(() => []);
+
+      // Rotate deeper through engaged cross-device history for native video.getVideoDiscover recommendations
+      const discoverExcluded = new Set(initialExcluded);
+      for (const h of effectiveHistory) {
+        if (h && h.id) discoverExcluded.add(h.id);
+      }
       let discoverPromise = Promise.resolve([]);
-      if (effectiveHistory.length > 0) {
-        const dStart = (Math.floor(offset / 36) * 3) % effectiveHistory.length;
+      if (engagedHistory.length > 0) {
+        const dStart = (Math.floor(offset / 36) * 3) % engagedHistory.length;
         const rotatedSeeds = [];
-        for (let i = 0; i < Math.min(3, effectiveHistory.length); i++) {
-          rotatedSeeds.push(effectiveHistory[(dStart + i) % effectiveHistory.length]);
+        for (let i = 0; i < Math.min(3, engagedHistory.length); i++) {
+          rotatedSeeds.push(engagedHistory[(dStart + i) % engagedHistory.length]);
         }
         discoverPromise = this.getVideoDiscoverRecommendations(rotatedSeeds, discoverExcluded, 6).catch(() => []);
       }
 
-      // Next tier of recommendations - circular wrap-around seeds
-      const seeds = this.extractRecommendationSeeds(effectiveHistory);
+      // Next tier of recommendations - circular wrap-around engaged seeds
+      const seeds = this.extractRecommendationSeeds(engagedHistory, effectiveProgress);
       const baseSeeds = seeds.length > 0 ? seeds : [
-        'шоу', 'стендап', 'новости', 'обзор', 'интервью', 'гаджеты', 'кино', 'игры'
+        'шоу', 'стендап', 'обзор', 'интервью', 'гаджеты', 'кино', 'игры'
       ];
       const sIdx = Math.floor(offset / 24) * 2;
       const nextSeeds = [
@@ -2786,10 +3234,10 @@ class VKApi {
           filters: 'long',
           sort: 0,
           extended: 1
-        }).then(resp => this.parseSearchRecommendationResponse(resp, userGroupIds, new Set(), 540)).catch(() => [])
+        }).then(resp => this.parseSearchRecommendationResponse(resp, userGroupIds, discoverExcluded, 540)).catch(() => [])
       );
 
-      // Next tier of premier popular channels (Ida Galich, Shastun, Vpiska, Azamat, Natalnaya Karta, etc.)
+      // Next tier of premier popular channels
       const premierChannels = this.getPremierPopularChannels();
       const pIdx = (Math.floor(offset / 24) * 2) % premierChannels.length;
       const ch1 = premierChannels[pIdx];
@@ -2799,8 +3247,9 @@ class VKApi {
         this.getChannelVideos(ch2.id, 4, ch2.name, 240, Math.floor(offset / 48) * 2).catch(() => [])
       ];
 
-      const [channelVideosResults, discoverResults, searchResults, premierResults] = await Promise.all([
+      const [channelVideosResults, serverPersonalResults, discoverResults, searchResults, premierResults] = await Promise.all([
         Promise.all(channelPromises),
+        serverPersonalPromise,
         discoverPromise,
         Promise.all(recPromises),
         Promise.all(premierPromises)
@@ -2809,12 +3258,13 @@ class VKApi {
       const flatCh = channelVideosResults.flat().filter(Boolean);
       const flatRecs = [
         ...(discoverResults || []),
+        ...(serverPersonalResults || []),
         ...searchResults.flat().filter(Boolean),
         ...premierResults.flat().filter(Boolean)
       ].map(v => ({ ...v, isRecommended: true }));
 
       const merged = [];
-      const seen = new Set();
+      const seen = new Set(initialExcluded);
       const seenTitles = new Set();
       const pushUnique = (item) => {
         if (!item || !item.id || seen.has(item.id)) return false;
@@ -2832,9 +3282,9 @@ class VKApi {
         if (merged.length % 3 === 0) {
           while (rIdx < flatRecs.length && !pushUnique(flatRecs[rIdx++])) {}
         }
-        if (merged.length >= count) break;
+        if (merged.length >= count * 2) break;
       }
-      while (rIdx < flatRecs.length && merged.length < count) {
+      while (rIdx < flatRecs.length && merged.length < count * 2) {
         pushUnique(flatRecs[rIdx++]);
       }
 
@@ -2849,12 +3299,26 @@ class VKApi {
 
       // Filter out stale videos older than 1.5 years if we have enough items
       const freshMerged = merged.filter(v => !v.date || (now - Number(v.date)) <= MAX_REC_AGE);
-      const result = (freshMerged.length >= 6) ? freshMerged : merged;
+      const pool = (freshMerged.length >= 6) ? freshMerged : merged;
 
-      // Sort batch chronologically (newest first)
-      result.sort((a, b) => (Number(b.date) || 0) - (Number(a.date) || 0));
+      // Rank batch with hybrid relevance + freshness decay
+      const watchWeights = this.computeWatchChannelWeights(effectiveHistory, effectiveProgress);
+      const scored = pool.map(v => {
+        const ownerId = parseInt(String(v.id || '').split('_')[0], 10) || 0;
+        let affinity = v.isRecommended ? 55 : 60;
+        if (v.isDiscover) affinity += 40;
+        if (v.isPersonalFeed) affinity += 30;
+        if (watchWeights[ownerId]) affinity += Math.min(35, watchWeights[ownerId] * 15);
+        const viewsNum = this.parseViewsCount(v);
+        if (viewsNum > 500000) affinity += 15;
+        else if (viewsNum > 100000) affinity += 8;
+        if (v.is4K) affinity += 8;
+        const score = affinity * this.computeFreshnessFactor(v.date, now);
+        return { video: v, score, date: Number(v.date) || 0 };
+      });
+      scored.sort((a, b) => (b.score - a.score) || (b.date - a.date));
 
-      return result.slice(0, count);
+      return scored.slice(0, count).map(s => s.video);
     } catch (e) {
       console.warn('[VKApi] getMoreSmartFeedVideos error:', e);
       return [];
@@ -2990,28 +3454,8 @@ class VKApi {
     try {
       const resp = await this.getCachedUserGroups(150);
 
-      const stopWords = [
-        'администрация', 'муниципал', 'оханск', 'мбоу', 'сош', 'дума',
-        'орган власти', 'госуслуг', 'подслушано', 'объявлен', 'барахолк',
-        'детский сад', 'поликлиника', 'больница', 'жкх', 'суд', 'новости', 'газета',
-        'wildberries', 'ozon', 'lamoda', 'wb', 'находки', 'aliexpress',
-        'маникюр', 'ногти', 'прически', 'макияж',
-        'доставка', 'суши', 'роллы', 'кафе', 'торт', 'клубника',
-        'цветы', 'букет',
-        'дизайн интерьер', 'интерьер и декор',
-        'выкройки', 'пошив', 'аренда', 'мебели', 'обои', 'финунивер', 'нсо '
-      ];
-
       const items = (resp && resp.items) || [];
-      const validChannels = items.filter(g => {
-        if (!g) return false;
-        const name = (g.name || '').toLowerCase();
-        const act = (g.activity || '').toLowerCase();
-        for (const sw of stopWords) {
-          if (name.includes(sw) || act.includes(sw)) return false;
-        }
-        return true;
-      });
+      const validChannels = items.filter(g => this.isEntertainmentChannel(g));
 
       // Rank subscribed channels by popularity / verified status
       const ranked = [...validChannels].sort((a, b) => {
@@ -3020,8 +3464,8 @@ class VKApi {
         return scoreB - scoreA;
       });
 
-      // Fast batching: up to 24 channels per page (next tiers load dynamically on scroll)
-      const topChannels = ranked.slice(channelOffset, channelOffset + 24);
+      // Fast batching: 16 channels per page (next tiers load early in background before user reaches end)
+      const topChannels = ranked.slice(channelOffset, channelOffset + 16);
       if (topChannels.length === 0) return [];
       const channelResults = await Promise.all(
         topChannels.map(ch => this.getChannelVideos(-ch.id, 12, ch.name, minDuration).catch(() => []))
@@ -3084,8 +3528,10 @@ class VKApi {
       author: item.owner_name || (item.owner_id < 0 ? 'Сообщество' : 'VK Видео'),
       duration: this.formatDuration(item.duration || 0),
       views: this.formatViews(item.views || 0),
+      viewsCount: Number(item.views) || 0,
       thumbnail: this.getBestThumbnail(item),
       lqip: this.getLqipThumbnail(item),
+      trackCode: item.track_code || '',
       date: item.date || item.adding_date || null,
       is4K: has4k,
       isHD: has1080
