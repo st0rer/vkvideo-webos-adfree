@@ -328,12 +328,19 @@ class VideoPlayer {
           this.scheduleStallWatchdog();
           return;
         }
-        if (this.currentVideo.streams && this.currentVideo.streams.hls && window.Hls && Hls.isSupported()) {
+        if (this.currentVideo.streams && (this.currentVideo.streams.mp4_2160 || this.currentVideo.streams.hls)) {
           this._shakaFailedForSession = true;
-          this.app.showToast('Переключение на стабильный HLS поток...');
           const targetH = this.preferredQualityHeight !== undefined ? this.preferredQualityHeight : 2160;
-          this.playHls(this.currentVideo.streams.hls, this.currentVideo.isLive, resumeAt, targetH);
-          return;
+          if (!this.currentVideo.isLive && this.currentVideo.streams.mp4_2160 && targetH >= 2160) {
+            this.app.showToast('Переключение на прямой 4K поток...');
+            this.playDirect(this.currentVideo.streams.mp4_2160, '4K 2160p', resumeAt);
+            return;
+          }
+          if (this.currentVideo.streams.hls && window.Hls && Hls.isSupported()) {
+            this.app.showToast('Переключение на стабильный HLS поток...');
+            this.playHls(this.currentVideo.streams.hls, this.currentVideo.isLive, resumeAt, targetH);
+            return;
+          }
         }
       }
 
@@ -369,9 +376,11 @@ class VideoPlayer {
       this.currentVideo = freshDetails;
       const streams = freshDetails.streams || {};
       const targetH = this.preferredQualityHeight !== undefined ? this.preferredQualityHeight : 2160;
-      const dashUrl = streams.dash_webm_av1 || streams.dash_webm;
+      const dashUrl = streams.dash_webm || streams.dash_webm_av1;
       if (!this._shakaFailedForSession && dashUrl && window.shaka && shaka.Player.isBrowserSupported()) {
         this.playShaka(dashUrl, targetH, targetTime);
+      } else if (!freshDetails.isLive && streams.mp4_2160 && (targetH === undefined || targetH >= 2160)) {
+        this.playDirect(streams.mp4_2160, '4K 2160p', targetTime);
       } else if (streams.hls && window.Hls && Hls.isSupported()) {
         this.playHls(streams.hls, freshDetails.isLive, targetTime, targetH);
       } else {
@@ -496,6 +505,7 @@ class VideoPlayer {
     this._lastHlsRelockMs = 0;
     this._shakaRelockCount = 0;
     this._shakaFailedForSession = false;
+    this._directFallbackAttempted = false;
     this.dropToastShown = false;
     this.lastProgressTime = 0;
     this._lastProgressSaveMs = 0;
@@ -567,11 +577,14 @@ class VideoPlayer {
     // Start screensaver suppression for LG OLED
     this.startPowerKeepAlive();
 
-    // Priority 1: Hardware-accelerated 4K AV1 / VP9 via Shaka Player (0 dropped frames)
-    const av1Url = streams.dash_webm_av1;
+    // Priority 1: Hardware-accelerated 4K VP9 / AV1 via Shaka Player (VP9 = 0.0% drop on LG C1)
+    // Priority 2: Direct MP4 4K via native webOS Starfish pipeline (avoids 34-42% MSE H.264 drops)
     const vp9Url = streams.dash_webm;
-    if ((av1Url || vp9Url) && window.shaka && shaka.Player.isBrowserSupported()) {
-      this.playShaka(av1Url || vp9Url, 2160);
+    const av1Url = streams.dash_webm_av1;
+    if ((vp9Url || av1Url) && window.shaka && shaka.Player.isBrowserSupported()) {
+      this.playShaka(vp9Url || av1Url, 2160);
+    } else if (!videoData.isLive && direct4K) {
+      this.playDirect(direct4K, '4K 2160p');
     } else if (hlsUrl && window.Hls && Hls.isSupported()) {
       this.playHls(hlsUrl, videoData.isLive, null, 2160);
     } else if (direct4K) {
@@ -609,6 +622,14 @@ class VideoPlayer {
     }
   }
 
+  _getShakaCodecTag(codec) {
+    const low = typeof codec === 'string' ? codec.toLowerCase() : '';
+    if (low.includes('vp09') || low.includes('vp9')) return 'VP9';
+    if (low.includes('av01')) return 'AV1';
+    if (low.includes('hev1') || low.includes('hvc1')) return 'HEVC';
+    return 'AV1';
+  }
+
   async playShaka(manifestUrl, preferredHeight = 2160, resumeOverride = null) {
     this.cleanupEngines();
     const sessionId = this.playbackSessionId;
@@ -631,7 +652,7 @@ class VideoPlayer {
           defaultBandwidthEstimate: 100000000,
           useNetworkInformation: false
         },
-        preferredVideoCodecs: ['av01', 'vp09', 'vp9'],
+        preferredVideoCodecs: ['vp09', 'vp9', 'av01'],
         streaming: {
           bufferingGoal: 12,
           rebufferingGoal: 2,
@@ -655,10 +676,14 @@ class VideoPlayer {
         console.warn('[Player] Shaka async error:', err);
         this._shakaFailedForSession = true;
         const resumeAt = Math.floor(this.video.currentTime || this.pendingResumeTime || resumeTime || 0);
-        if (this.currentVideo && this.currentVideo.streams && this.currentVideo.streams.hls && window.Hls && Hls.isSupported()) {
+        const targetH = this.preferredQualityHeight !== undefined ? this.preferredQualityHeight : 2160;
+        const streams = this.currentVideo && this.currentVideo.streams ? this.currentVideo.streams : {};
+        if (!isLive && streams.mp4_2160 && targetH >= 2160) {
+          this.app.showToast('Переключение на прямой 4K поток...');
+          this.playDirect(streams.mp4_2160, '4K 2160p', resumeAt);
+        } else if (streams.hls && window.Hls && Hls.isSupported()) {
           this.app.showToast('Переключение на HLS поток...');
-          const targetH = this.preferredQualityHeight !== undefined ? this.preferredQualityHeight : 2160;
-          this.playHls(this.currentVideo.streams.hls, isLive, resumeAt, targetH);
+          this.playHls(streams.hls, isLive, resumeAt, targetH);
         }
       });
 
@@ -697,18 +722,18 @@ class VideoPlayer {
       await this.shakaPlayer.load(manifestUrl, resumeTime > 0 ? resumeTime : null);
       if (sessionId !== this.playbackSessionId || !this.shakaPlayer) return;
 
-      // Extract unique resolution tracks for quality modal (prefer AV1 codec, then higher bandwidth)
+      // Extract unique resolution tracks for quality modal (prefer VP9 over AV1 on LG C1, then higher bandwidth)
       const rawTracks = this.shakaPlayer.getVariantTracks();
       const heightMap = new Map();
-      const isAv1Codec = (c) => typeof c === 'string' && c.toLowerCase().includes('av01');
+      const isVp9Codec = (c) => typeof c === 'string' && (c.toLowerCase().includes('vp09') || c.toLowerCase().includes('vp9'));
       rawTracks.filter(t => t.videoCodec && t.height).forEach(t => {
         const existing = heightMap.get(t.height);
         if (!existing) {
           heightMap.set(t.height, t);
         } else {
-          const tAv1 = isAv1Codec(t.videoCodec);
-          const eAv1 = isAv1Codec(existing.videoCodec);
-          if ((tAv1 && !eAv1) || (tAv1 === eAv1 && (t.bandwidth || 0) > (existing.bandwidth || 0))) {
+          const tVp9 = isVp9Codec(t.videoCodec);
+          const eVp9 = isVp9Codec(existing.videoCodec);
+          if ((tVp9 && !eVp9) || (tVp9 === eVp9 && (t.bandwidth || 0) > (existing.bandwidth || 0))) {
             heightMap.set(t.height, t);
           }
         }
@@ -739,6 +764,7 @@ class VideoPlayer {
 
         this.shakaPlayer.configure({ abr: { enabled: false } });
         const targetLvl = this.availableLevels[targetIndex];
+        let activeCodecTag = 'AV1';
         if (targetLvl && targetLvl.shakaTrack) {
           if (!targetLvl.shakaTrack.active) {
             this.shakaPlayer.selectVariantTrack(targetLvl.shakaTrack, true);
@@ -746,7 +772,8 @@ class VideoPlayer {
           this.currentLevelIndex = targetIndex;
           this.lockedLevelIndex = targetIndex;
           this.preferredQualityHeight = targetLvl.height;
-          const label = targetLvl.height >= 2160 ? '4K 2160p (AV1)' : `${targetLvl.height}p (AV1)`;
+          activeCodecTag = this._getShakaCodecTag(targetLvl.codec);
+          const label = targetLvl.height >= 2160 ? `4K 2160p (${activeCodecTag})` : `${targetLvl.height}p (${activeCodecTag})`;
           this.qualityBadgeEl.textContent = label;
         }
       }
@@ -757,7 +784,9 @@ class VideoPlayer {
         }
         this.app.showToast(`▶ Продолжение с ${this.formatTime(resumeTime)}`);
       } else {
-        this.app.showToast(`⚡ Аппаратный 4K AV1 (без рывков) активен`);
+        const chosenLvl = this.availableLevels[this.currentLevelIndex] || this.availableLevels[0];
+        const tag = this._getShakaCodecTag(chosenLvl && chosenLvl.codec);
+        this.app.showToast(`⚡ Аппаратный 4K ${tag} (без рывков) активен`);
       }
 
       this.scheduleStallWatchdog();
@@ -767,12 +796,16 @@ class VideoPlayer {
       this.updatePlayBtn();
     } catch (err) {
       if (sessionId !== this.playbackSessionId) return;
-      console.warn('[Player] Shaka load failed, falling back to HLS:', err);
+      console.warn('[Player] Shaka load failed, falling back:', err);
       this._shakaFailedForSession = true;
-      if (this.currentVideo && this.currentVideo.streams && this.currentVideo.streams.hls) {
+      const targetH = this.preferredQualityHeight !== undefined ? this.preferredQualityHeight : 2160;
+      const streams = this.currentVideo && this.currentVideo.streams ? this.currentVideo.streams : {};
+      if (!isLive && streams.mp4_2160 && targetH >= 2160) {
+        this.app.showToast('Переключение на прямой 4K поток...');
+        this.playDirect(streams.mp4_2160, '4K 2160p', resumeTime);
+      } else if (streams.hls) {
         this.app.showToast('Переключение на HLS поток...');
-        const targetH = this.preferredQualityHeight !== undefined ? this.preferredQualityHeight : 2160;
-        this.playHls(this.currentVideo.streams.hls, isLive, resumeTime, targetH);
+        this.playHls(streams.hls, isLive, resumeTime, targetH);
       }
     }
   }
@@ -782,6 +815,27 @@ class VideoPlayer {
     const vidId = this.currentVideo ? this.currentVideo.id : null;
     const isLive = Boolean(this.currentVideo && this.currentVideo.isLive);
     const resumeTime = resumeOverride !== null ? resumeOverride : this.getValidResumeTime(vidId, isLive);
+
+    // Populate quality levels from direct MP4 streams so Quality Modal works cleanly
+    const s = (this.currentVideo && this.currentVideo.streams) ? this.currentVideo.streams : {};
+    const directCandidates = [
+      { height: 2160, width: 3840, bitrate: 8000000, url: s.mp4_2160, label: '4K 2160p' },
+      { height: 1440, width: 2560, bitrate: 4500000, url: s.mp4_1440, label: '2K 1440p' },
+      { height: 1080, width: 1920, bitrate: 3000000, url: s.mp4_1080, label: '1080p FHD' },
+      { height: 720,  width: 1280, bitrate: 1800000, url: s.mp4_720,  label: '720p HD' },
+      { height: 480,  width: 852,  bitrate: 900000,  url: s.mp4_480,  label: '480p SD' },
+      { height: 360,  width: 640,  bitrate: 600000,  url: s.mp4_360,  label: '360p SD' }
+    ].filter(c => !!c.url);
+    this.availableLevels = directCandidates;
+    const matchedIdx = directCandidates.findIndex(c => c.url === url);
+    if (matchedIdx !== -1) {
+      this.currentLevelIndex = matchedIdx;
+      this.lockedLevelIndex = matchedIdx;
+      this.preferredQualityHeight = directCandidates[matchedIdx].height;
+    } else if (directCandidates.length > 0) {
+      this.currentLevelIndex = 0;
+      this.lockedLevelIndex = 0;
+    }
 
     this.video.src = url;
     this.qualityBadgeEl.textContent = qualityLabel;
@@ -1194,7 +1248,8 @@ class VideoPlayer {
         if (lvl && lvl.shakaTrack) {
           this.shakaPlayer.selectVariantTrack(lvl.shakaTrack, true);
           const is4k = lvl.height >= 2160;
-          const label = is4k ? '4K 2160p (AV1)' : `${lvl.height}p`;
+          const tag = this._getShakaCodecTag(lvl.codec);
+          const label = is4k ? `4K 2160p (${tag})` : `${lvl.height}p (${tag})`;
           this.qualityBadgeEl.textContent = label;
           this.app.showToast(`Качество: ${label}`);
         }
@@ -1211,6 +1266,19 @@ class VideoPlayer {
         const label = lvl.height >= 2160 ? '4K 2160p' : (lvl.height ? `${lvl.height}p` : 'MAX');
         this.qualityBadgeEl.textContent = label;
         this.app.showToast(`Качество: ${label}`);
+      }
+    } else if (this.currentVideo && this.currentVideo.streams) {
+      const curPos = Math.floor(this.video.currentTime || this.pendingResumeTime || 0);
+      if (levelIndex === -1) {
+        if (this.currentVideo.streams.hls && window.Hls && Hls.isSupported()) {
+          this.playHls(this.currentVideo.streams.hls, Boolean(this.currentVideo.isLive), curPos, -1);
+        }
+      } else {
+        const lvl = this.availableLevels[levelIndex];
+        if (lvl && lvl.url) {
+          const label = lvl.label || (lvl.height >= 2160 ? '4K 2160p' : `${lvl.height}p`);
+          this.playDirect(lvl.url, label, curPos);
+        }
       }
     }
     this.wakeOSD();
@@ -1488,6 +1556,13 @@ class VideoPlayer {
     console.error('[Player] Video element error:', e);
     this.showBuffering(false);
     this.clearStallWatchdog();
+    if (!this.shakaPlayer && !this.hls && !this._directFallbackAttempted && this.currentVideo && this.currentVideo.streams && this.currentVideo.streams.hls && window.Hls && Hls.isSupported()) {
+      this._directFallbackAttempted = true;
+      const resumeAt = Math.floor(this.video.currentTime || this.pendingResumeTime || 0);
+      const targetH = this.preferredQualityHeight !== undefined ? this.preferredQualityHeight : 2160;
+      this.app.showToast('Переключение на HLS поток...');
+      this.playHls(this.currentVideo.streams.hls, Boolean(this.currentVideo.isLive), resumeAt, targetH);
+    }
   }
 
   formatTime(seconds) {

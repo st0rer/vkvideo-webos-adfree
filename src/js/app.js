@@ -2511,11 +2511,19 @@ class VKVideoApp {
         let label = `${lvl.height}p`;
         let tag = '';
         if (is4k) {
-          const isAv1 = this.player.shakaPlayer !== null;
-          label = isAv1 ? '4K Ultra HD (2160p) [AV1]' : '4K Ultra HD (2160p)';
-          tag = isAv1
-            ? '<span class="badge-4k" style="background:#16a34a;color:#fff;">4K AV1 60fps ПЛАВНО</span>'
-            : '<span class="badge-4k" style="background:#dc2626;color:#fff;">MAX 4K</span>';
+          const isShaka = this.player.shakaPlayer !== null;
+          const codecStr = typeof lvl.codec === 'string' ? lvl.codec.toLowerCase() : '';
+          if (isShaka) {
+            const codecLabel = (codecStr.includes('vp09') || codecStr.includes('vp9')) ? 'VP9' : 'AV1';
+            label = `4K Ultra HD (2160p) [${codecLabel}]`;
+            tag = `<span class="badge-4k" style="background:#16a34a;color:#fff;">4K ${codecLabel} ПЛАВНО</span>`;
+          } else if (lvl.url) {
+            label = '4K Ultra HD (2160p)';
+            tag = '<span class="badge-4k" style="background:#16a34a;color:#fff;">4K MP4 ПЛАВНО</span>';
+          } else {
+            label = '4K Ultra HD (2160p)';
+            tag = '<span class="badge-4k" style="background:#dc2626;color:#fff;">MAX 4K</span>';
+          }
         } else if (is2k) {
           label = '2K Quad HD (1440p)';
           tag = '<span class="badge-4k" style="background:#16a34a;color:#fff;">60fps РЕКОМЕНДУЕТСЯ</span>';
@@ -2534,16 +2542,18 @@ class VKVideoApp {
         list.appendChild(btn);
       });
 
-      // Auto level at bottom (spans 2 columns)
-      const autoBtn = document.createElement('button');
-      const isAutoActive = this.player.currentLevelIndex === -1;
-      autoBtn.className = `option-btn auto-quality-btn focusable ${isAutoActive ? 'active' : ''}`;
-      autoBtn.innerHTML = `<span>Автоматический выбор (Адаптивный) ${isAutoActive ? '✓' : ''}</span>`;
-      autoBtn.addEventListener('click', () => {
-        this.player.setQuality(-1);
-        this.closeAllModals();
-      });
-      list.appendChild(autoBtn);
+      // Auto level at bottom (spans 2 columns) when an adaptive HLS/Shaka stream is available
+      if (this.player.shakaPlayer || this.player.hls || (this.player.currentVideo && this.player.currentVideo.streams && this.player.currentVideo.streams.hls)) {
+        const autoBtn = document.createElement('button');
+        const isAutoActive = this.player.currentLevelIndex === -1;
+        autoBtn.className = `option-btn auto-quality-btn focusable ${isAutoActive ? 'active' : ''}`;
+        autoBtn.innerHTML = `<span>Автоматический выбор (Адаптивный) ${isAutoActive ? '✓' : ''}</span>`;
+        autoBtn.addEventListener('click', () => {
+          this.player.setQuality(-1);
+          this.closeAllModals();
+        });
+        list.appendChild(autoBtn);
+      }
     }
 
     modal.style.display = 'flex';

@@ -667,3 +667,73 @@ test('VideoPlayer - HLS relocks 4K if hls.js error-controller flips autoLevelEna
     player.close();
   }
 });
+
+test('VideoPlayer - prioritizes VP9 (dash_webm) over AV1 and routes H.264 4K VOD through Direct MP4 instead of MSE HLS', async () => {
+  const app = new MockApp();
+  let shakaLoadedUrl = null;
+
+  class MockShakaPlayer {
+    static isBrowserSupported() { return true; }
+    constructor(video) { this.video = video; }
+    configure() {}
+    getNetworkingEngine() { return { registerRequestFilter() {} }; }
+    addEventListener() {}
+    async load(url) { shakaLoadedUrl = url; }
+    getVariantTracks() {
+      return [{ id: 1, height: 2160, width: 3840, bandwidth: 9010000, videoCodec: 'vp09.00.50.08', active: true }];
+    }
+    selectVariantTrack() {}
+    destroy() {}
+  }
+
+  globalThis.shaka = { Player: MockShakaPlayer };
+  win.shaka = globalThis.shaka;
+
+  const player = new VideoPlayer(app);
+  try {
+    // Case 1: Both VP9 and AV1 exist -> VP9 (0% drop on LG C1) must win
+    await player.loadAndPlay({
+      id: '-999_1',
+      title: 'VP9 vs AV1 Test',
+      streams: {
+        dash_webm: 'https://cdn.vk.com/vp9.mpd',
+        dash_webm_av1: 'https://cdn.vk.com/av1.mpd',
+        hls: 'https://cdn.vk.com/fallback.m3u8',
+        mp4_2160: 'https://cdn.vk.com/4k.mp4'
+      }
+    });
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(shakaLoadedUrl, 'https://cdn.vk.com/vp9.mpd', 'VP9 dash_webm must be preferred over AV1');
+    assert.equal(player.qualityBadgeEl.textContent, '4K 2160p (VP9)');
+
+    // Case 2: H.264 4K only (no VP9/AV1) -> Direct MP4 2160p must be chosen over HLS MSE
+    await player.loadAndPlay({
+      id: '-999_2',
+      title: 'H.264 4K Direct MP4 Test',
+      streams: {
+        hls: 'https://cdn.vk.com/h264.m3u8',
+        mp4_2160: 'https://cdn.vk.com/4k.mp4',
+        mp4_1440: 'https://cdn.vk.com/1440.mp4',
+        mp4_1080: 'https://cdn.vk.com/1080.mp4'
+      }
+    });
+    assert.equal(player.hls, null, 'H.264 4K VOD must NOT use hls.js MSE when mp4_2160 is present');
+    assert.equal(player.video.src, 'https://cdn.vk.com/4k.mp4');
+    assert.equal(player.qualityBadgeEl.textContent, '4K 2160p');
+    assert.equal(player.availableLevels.length, 3, 'Direct MP4 mode must populate availableLevels for Quality Modal');
+
+    // Switching Direct quality to 1440p preserves timestamp & updates src
+    player.video.currentTime = 42;
+    player.setQuality(1);
+    assert.equal(player.video.src, 'https://cdn.vk.com/1440.mp4');
+    assert.equal(player.qualityBadgeEl.textContent, '2K 1440p');
+
+    // If Direct MP4 fires video error -> falls back cleanly to HLS
+    player.video.dispatchEvent({ type: 'error' });
+    assert.ok(player.hls, 'Video element error in Direct MP4 mode must fall back to HLS');
+  } finally {
+    player.close();
+    delete globalThis.shaka;
+    delete win.shaka;
+  }
+});
