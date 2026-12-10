@@ -97,6 +97,13 @@ class SpatialNavigation {
       e.preventDefault();
       return;
     }
+    if (key === 179 || (key === 32 && !(e.target && ['INPUT', 'TEXTAREA'].includes(e.target.tagName)))) { // MediaPlayPause / Space
+      if (this.app.player.container.style.display !== 'none') {
+        this.app.player.togglePlay();
+        e.preventDefault();
+        return;
+      }
+    }
     if (key === 413) { // Stop
       if (this.app.player.container.style.display !== 'none') {
         this.app.player.close();
@@ -163,27 +170,13 @@ class SpatialNavigation {
           e.preventDefault();
           return;
         }
-        if (player.video.paused) {
-          // If video is paused, pressing OK resumes immediately unless user intentionally focused a utility/seek button
-          if (this.currentFocused && ['btn-quality', 'btn-speed', 'btn-close-player', 'btn-rewind', 'btn-forward'].includes(this.currentFocused.id)) {
-            this.currentFocused.click();
-          } else {
-            player.togglePlay();
-          }
+        if (osdHidden) {
+          // Standard Smart TV rule: when OSD is hidden, OK always toggles play/pause immediately (never clicks stale background controls)
+          player.togglePlay();
+        } else if (this.currentFocused && ['btn-quality', 'btn-speed', 'btn-close-player', 'btn-rewind', 'btn-forward'].includes(this.currentFocused.id)) {
+          this.currentFocused.click();
         } else {
-          // Video is currently playing
-          if (osdHidden) {
-            // Wakes OSD and immediately pauses
-            player.togglePlay();
-          } else {
-            // OSD is visible
-            if (this.currentFocused && ['btn-quality', 'btn-speed', 'btn-close-player', 'btn-rewind', 'btn-forward'].includes(this.currentFocused.id)) {
-              this.currentFocused.click();
-            } else {
-              // On play/pause button, progress-track, or background: toggle play/pause
-              player.togglePlay();
-            }
-          }
+          player.togglePlay();
         }
         e.preventDefault();
         return;
@@ -192,19 +185,16 @@ class SpatialNavigation {
       // 2. Left (37) and Right (39)
       if (key === 37 || key === 39) {
         const dir = key === 39 ? 1 : -1;
-        if (osdHidden || player.isSeeking) {
-          // Seeking mode: accelerated seek WITHOUT waking the heavy OSD menu!
+        const onProgressTrack = this.currentFocused && this.currentFocused.id === 'progress-track';
+        if (osdHidden || player.seekCommitTimer || onProgressTrack) {
+          // Seeking mode when OSD is hidden, actively scrubbing, or focused on timeline track
           if (!player.currentVideo || !player.currentVideo.isLive) {
             player.seekAccelerated(dir);
           }
         } else {
-          // OSD visible:
-          if (this.currentFocused && this.currentFocused.id === 'progress-track') {
-            if (!player.currentVideo || !player.currentVideo.isLive) {
-              player.seekAccelerated(dir);
-            }
-          } else {
-            // Navigate only across visible control buttons
+          // OSD visible on control bar buttons -> clear post-seek safety lock & navigate controls
+          if (player.isSeeking) player.isSeeking = false;
+          // Navigate only across visible control buttons
             const buttons = [
               document.getElementById('btn-play-pause'),
               document.getElementById('btn-rewind'),
@@ -226,7 +216,6 @@ class SpatialNavigation {
               this.setFocus(buttons[curIdx]);
             }
             player.wakeOSD(4500);
-          }
         }
         e.preventDefault();
         return;
@@ -250,16 +239,18 @@ class SpatialNavigation {
 
       // 4. Down (40)
       if (key === 40) {
-        if (!osdHidden) {
-          if (this.currentFocused && this.currentFocused.id === 'progress-track') {
-            // Move down from progress bar to play button
-            const playBtn = document.getElementById('btn-play-pause');
-            if (playBtn) this.setFocus(playBtn);
-            player.wakeOSD(4500);
-          } else {
-            // Down while on buttons dismisses OSD immediately for clean viewing
-            player.hideOSD();
-          }
+        if (osdHidden) {
+          // Standard Smart TV UX: Down while OSD hidden wakes controls cleanly (matching Up)
+          player.wakeOSD(4500);
+          if (player.playBtn) this.setFocus(player.playBtn);
+        } else if (this.currentFocused && this.currentFocused.id === 'progress-track') {
+          // Move down from progress bar to play button
+          const playBtn = document.getElementById('btn-play-pause');
+          if (playBtn) this.setFocus(playBtn);
+          player.wakeOSD(4500);
+        } else {
+          // Down while on bottom buttons dismisses OSD immediately for clean viewing
+          player.hideOSD();
         }
         e.preventDefault();
         return;

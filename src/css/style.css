@@ -285,10 +285,10 @@ html, body {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 8px;
-  margin-bottom: 14px;
-  padding-bottom: 14px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  gap: 6px;
+  margin-bottom: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
   flex-shrink: 0;
 }
 
@@ -301,17 +301,26 @@ html, body {
 }
 
 .section-title {
-  font-size: 34px;
+  font-size: 32px;
   font-weight: 700;
-  letter-spacing: -0.5px;
+  letter-spacing: -0.4px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 14px;
 }
 
+.section-count {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text-muted);
+  background: rgba(255, 255, 255, 0.08);
+  padding: 4px 12px;
+  border-radius: 999px;
+}
+
 .section-subtitle {
-  font-size: 19px;
+  font-size: 18px;
   color: var(--text-muted);
 }
 
@@ -645,39 +654,37 @@ html, body {
 
 .badge-overlay-4k {
   position: static;
-  background: rgba(14, 17, 23, 0.92);
-  border: 1.5px solid var(--badge-4k-border);
-  color: var(--badge-4k-text);
-  font-size: 13px;
-  font-weight: 800;
-  padding: 3px 8px;
+  background: rgba(10, 12, 18, 0.76);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  color: #f5c469;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 2px 7px;
   border-radius: 6px;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.7);
-  letter-spacing: 0.5px;
+  letter-spacing: 0.4px;
 }
 
 .badge-overlay-fhd {
   position: static;
-  background: rgba(14, 17, 23, 0.92);
-  border: 1.5px solid #388bfd;
-  color: #58a6ff;
-  font-size: 13px;
-  font-weight: 800;
-  padding: 3px 8px;
+  background: rgba(10, 12, 18, 0.76);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #c9d1d9;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 2px 7px;
   border-radius: 6px;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.7);
 }
 
 .badge-overlay-live {
   position: static;
-  background: rgba(36, 14, 14, 0.92);
-  border: 1.5px solid var(--badge-live-border);
-  color: #ff6b6b;
-  font-size: 13px;
+  background: rgba(217, 48, 37, 0.9);
+  border: none;
+  color: #ffffff;
+  font-size: 12px;
   font-weight: 800;
   padding: 3px 8px;
   border-radius: 6px;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.7);
+  letter-spacing: 0.5px;
 }
 
 .badge-overlay-rec {
@@ -1064,7 +1071,7 @@ html, body {
   object-fit: contain;
 }
 
-/* Player OSD Overlay */
+/* Player OSD Overlay (Apple TV / YouTube TV clean vignette) */
 #player-osd {
   position: absolute;
   top: 0;
@@ -1075,8 +1082,8 @@ html, body {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  padding: 60px 80px;
-  background: linear-gradient(180deg, rgba(0, 0, 0, 0.88) 0%, rgba(0, 0, 0, 0) 30%, rgba(0, 0, 0, 0) 70%, rgba(0, 0, 0, 0.92) 100%);
+  padding: 68px 72px 48px 72px;
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0.78) 0%, rgba(0, 0, 0, 0) 26%, rgba(0, 0, 0, 0) 68%, rgba(0, 0, 0, 0.88) 100%);
   opacity: 1;
   transition: opacity 0.22s ease-out;
   will-change: opacity;
@@ -1185,50 +1192,55 @@ html, body {
 }
 
 .osd-title {
-  font-size: 36px;
+  font-size: 32px;
   font-weight: 700;
-  margin-bottom: 10px;
-  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.9);
+  margin-bottom: 6px;
+  text-shadow: 0 2px 12px rgba(0, 0, 0, 0.85);
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
-  line-height: 1.25;
+  line-height: 1.24;
 }
 
 .osd-channel {
-  font-size: 22px;
-  color: #c9d1d9;
+  font-size: 20px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.72);
+  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.85);
 }
 
 .osd-badges {
   display: flex;
-  gap: 14px;
+  gap: 10px;
   align-items: center;
 }
 
 .active-quality-badge {
-  background: var(--badge-4k-bg);
-  border: 1.5px solid var(--badge-4k-border);
-  color: var(--badge-4k-text);
-  font-size: 20px;
-  font-weight: 800;
-  padding: 8px 18px;
-  border-radius: 10px;
-  box-shadow: 0 0 20px rgba(245, 176, 65, 0.4);
-}
-
-.adfree-live-badge {
-  background: rgba(76, 217, 100, 0.2);
-  border: 1.5px solid #4cd964;
-  color: #4cd964;
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  color: #f0f6fc;
   font-size: 16px;
-  font-weight: 800;
-  padding: 8px 14px;
-  border-radius: 10px;
+  font-weight: 700;
+  padding: 6px 15px;
+  border-radius: 999px;
+  letter-spacing: 0.3px;
 }
 
 /* Center Play/Pause/Loading Indicator */
+.buffering-overlay {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  z-index: 202;
+  pointer-events: none;
+}
+
 .osd-center {
   display: flex;
   justify-content: center;
@@ -1265,9 +1277,9 @@ html, body {
 
 .progress-track {
   flex: 1;
-  height: 12px;
-  background: rgba(255, 255, 255, 0.22);
-  border-radius: 6px;
+  height: 8px;
+  background: rgba(255, 255, 255, 0.24);
+  border-radius: 999px;
   position: relative;
   cursor: pointer;
 }
@@ -1277,8 +1289,8 @@ html, body {
   top: 0;
   left: 0;
   height: 100%;
-  background: rgba(255, 255, 255, 0.45);
-  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.4);
+  border-radius: 999px;
   width: 0%;
 }
 
@@ -1288,21 +1300,20 @@ html, body {
   left: 0;
   height: 100%;
   background: var(--accent-color);
-  border-radius: 6px;
+  border-radius: 999px;
   width: 0%;
-  box-shadow: 0 0 12px var(--accent-glow);
 }
 
 .progress-thumb {
   position: absolute;
   top: 50%;
   left: 0%;
-  width: 26px;
-  height: 26px;
+  width: 20px;
+  height: 20px;
   background: #ffffff;
   border-radius: 50%;
   transform: translate(-50%, -50%);
-  box-shadow: 0 0 12px rgba(0, 0, 0, 0.9);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.85);
   z-index: 4;
 }
 
@@ -1318,11 +1329,12 @@ html, body {
 }
 
 .progress-time {
-  font-size: 22px;
+  font-size: 20px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
-  min-width: 110px;
+  min-width: auto;
   text-align: right;
+  color: rgba(255, 255, 255, 0.9);
 }
 
 .progress-time-left {
@@ -1333,8 +1345,8 @@ html, body {
   display: flex;
   align-items: baseline;
   justify-content: flex-end;
-  gap: 12px;
-  min-width: 220px;
+  gap: 10px;
+  min-width: auto;
 }
 
 .progress-time-right-group .progress-time {
@@ -1359,73 +1371,76 @@ html, body {
 .controls-left, .controls-right {
   display: flex;
   align-items: center;
-  gap: 18px;
+  gap: 14px;
 }
 
 .player-btn {
-  background: rgba(255, 255, 255, 0.16);
-  border: 1.5px solid rgba(255, 255, 255, 0.18);
-  color: #ffffff;
-  padding: 14px 26px;
-  border-radius: 14px;
-  font-size: 20px;
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.94);
+  padding: 12px 22px;
+  border-radius: 999px;
+  font-size: 18px;
   font-weight: 600;
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   cursor: pointer;
-  transition: transform 0.12s ease-out, background-color 0.12s ease-out;
   will-change: transform;
 }
 
 .player-btn svg {
-  width: 26px;
-  height: 26px;
+  width: 24px;
+  height: 24px;
   fill: currentColor;
 }
 
-/* Dedicated Player Button Focus States (Optimized for LG OLED C1 60fps) */
+/* Signature High-Contrast Pill Focus (Apple TV / YouTube TV 10-Foot Standard) */
 .player-btn.focused,
 .player-btn:focus {
-  background: var(--accent-color) !important;
-  border-color: #ffffff !important;
-  color: #ffffff !important;
-  transform: scale(1.06) translateZ(0) !important;
-  outline: 3px solid #ffffff !important;
-  outline-offset: 2px !important;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.6) !important;
-}
-
-#btn-play-pause.focused,
-#btn-play-pause:focus {
   background: #ffffff !important;
-  color: #0b0e14 !important;
   border-color: #ffffff !important;
-  transform: scale(1.08) translateZ(0) !important;
-  outline: 3px solid var(--accent-color) !important;
-  outline-offset: 2px !important;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.7) !important;
+  color: #0b0e14 !important;
+  transform: scale(1.06) translateZ(0) !important;
+  outline: none !important;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.65) !important;
 }
 
-#btn-play-pause.focused svg,
-#btn-play-pause:focus svg {
+.player-btn.focused svg,
+.player-btn:focus svg {
   fill: #0b0e14 !important;
+}
+
+#btn-play-pause {
+  background: rgba(255, 255, 255, 0.2);
+  padding: 12px 26px;
 }
 
 #btn-close-player.focused,
 #btn-close-player:focus {
-  background: #f85149 !important;
-  border-color: #ffffff !important;
-  outline: 3px solid #ffffff !important;
-  outline-offset: 2px !important;
-  box-shadow: 0 4px 14px rgba(248, 81, 73, 0.6) !important;
+  background: #e5484d !important;
+  border-color: #e5484d !important;
+  color: #ffffff !important;
+  box-shadow: 0 8px 24px rgba(229, 72, 77, 0.5) !important;
+}
+
+#btn-close-player.focused svg,
+#btn-close-player:focus svg {
+  fill: #ffffff !important;
 }
 
 .progress-track.focused,
 .progress-track:focus {
-  outline: 3px solid #ffffff !important;
-  outline-offset: 3px !important;
-  background: rgba(255, 255, 255, 0.45) !important;
+  height: 14px !important;
+  outline: none !important;
+  background: rgba(255, 255, 255, 0.36) !important;
+}
+
+.progress-track.focused .progress-thumb,
+.progress-track:focus .progress-thumb {
+  width: 28px;
+  height: 28px;
+  box-shadow: 0 0 18px rgba(255, 255, 255, 0.8);
 }
 
 /* Modal Windows */
@@ -1573,17 +1588,17 @@ html, body {
   border: 1px solid rgba(0, 119, 255, 0.45);
 }
 
-/* Toast Notifications (centered pill so top-right badges & buttons never overlap) */
+/* Toast Notifications (compact top-center pill in gutter above OSD title) */
 #toast {
   position: absolute;
-  top: 26px;
+  top: 14px;
   left: 50%;
   background: rgba(20, 25, 35, 0.96);
   border: 1px solid rgba(255, 255, 255, 0.2);
   color: #ffffff;
-  padding: 13px 28px;
+  padding: 9px 22px;
   border-radius: 999px;
-  font-size: 20px;
+  font-size: 17px;
   font-weight: 600;
   display: flex;
   align-items: center;

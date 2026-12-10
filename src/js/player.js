@@ -32,6 +32,9 @@ class VideoPlayer {
     this._lastHlsRelockMs = 0;
     this._shakaRelockCount = 0;
     this._shakaFailedForSession = false;
+    this._shakaDestroyPromise = null;
+    this._directStallCount = 0;
+    this._userPaused = false;
     this.isPlaying = false;
     this.osdTimeout = null;
     this.statsInterval = null;
@@ -309,23 +312,23 @@ class VideoPlayer {
     }
   }
 
-  scheduleStallWatchdog() {
+  scheduleStallWatchdog(force = false) {
     this.clearStallWatchdog();
-    if (!this.video || this.video.paused || !this.currentVideo || this.currentVideo.isLive) return;
+    if (!this.video || !this.currentVideo || this.currentVideo.isLive || this._userPaused || (!force && this.video.paused)) return;
     const sessionId = this.playbackSessionId;
     this.stallWatchdogTimer = setTimeout(() => {
-      if (sessionId !== this.playbackSessionId || !this.video || this.video.paused || !this.currentVideo) return;
+      if (sessionId !== this.playbackSessionId || !this.video || !this.currentVideo || this._userPaused || (!force && this.video.paused)) return;
       this.stallRecoveryAttempts = (this.stallRecoveryAttempts || 0) + 1;
       const resumeAt = Math.floor(this.video.currentTime || this.pendingResumeTime || 0);
       console.warn(`[Player] Stall watchdog triggered (attempt ${this.stallRecoveryAttempts}) at ${resumeAt}s`);
 
-      // If Shaka DASH (AV1/VP9) stalled briefly, retry streaming once before falling back to HLS
+      // If Shaka DASH (AV1/VP9) stalled briefly, retry streaming once before falling back to Direct/HLS
       if (this.shakaPlayer) {
         if (this.stallRecoveryAttempts === 1 && typeof this.shakaPlayer.retryStreaming === 'function') {
           try {
             this.shakaPlayer.retryStreaming();
           } catch (e) {}
-          this.scheduleStallWatchdog();
+          this.scheduleStallWatchdog(true);
           return;
         }
         if (this.currentVideo.streams && (this.currentVideo.streams.mp4_2160 || this.currentVideo.streams.hls)) {
@@ -351,14 +354,22 @@ class VideoPlayer {
             if (targetPos > 0) this.video.currentTime = targetPos;
             this.hls.startLoad(targetPos > 0 ? targetPos : -1);
           } catch (e) {}
-          this.scheduleStallWatchdog();
+          this.scheduleStallWatchdog(true);
         } else {
           this.recoverExpiredStream(resumeAt);
         }
         return;
       }
 
-      // Direct MP4 fallback recovery
+      // Direct MP4 fallback recovery: refresh URL once, then escalate to HLS if MP4 keeps stalling
+      this._directStallCount = (this._directStallCount || 0) + 1;
+      if (this._directStallCount >= 2 && this.currentVideo.streams && this.currentVideo.streams.hls && window.Hls && Hls.isSupported()) {
+        this._directFallbackAttempted = true;
+        const targetH = this.preferredQualityHeight !== undefined ? this.preferredQualityHeight : 2160;
+        this.app.showToast('Переключение на HLS поток...');
+        this.playHls(this.currentVideo.streams.hls, Boolean(this.currentVideo.isLive), resumeAt, targetH);
+        return;
+      }
       if (this.stallRecoveryAttempts <= 2) {
         this.recoverExpiredStream(resumeAt);
       }
@@ -379,7 +390,7 @@ class VideoPlayer {
       const dashUrl = streams.dash_webm || streams.dash_webm_av1;
       if (!this._shakaFailedForSession && dashUrl && window.shaka && shaka.Player.isBrowserSupported()) {
         this.playShaka(dashUrl, targetH, targetTime);
-      } else if (!freshDetails.isLive && streams.mp4_2160 && (targetH === undefined || targetH >= 2160)) {
+      } else if (!freshDetails.isLive && !this._directFallbackAttempted && streams.mp4_2160 && (targetH === undefined || targetH >= 2160)) {
         this.playDirect(streams.mp4_2160, '4K 2160p', targetTime);
       } else if (streams.hls && window.Hls && Hls.isSupported()) {
         this.playHls(streams.hls, freshDetails.isLive, targetTime, targetH);
@@ -506,6 +517,8 @@ class VideoPlayer {
     this._shakaRelockCount = 0;
     this._shakaFailedForSession = false;
     this._directFallbackAttempted = false;
+    this._directStallCount = 0;
+    this._userPaused = false;
     this.dropToastShown = false;
     this.lastProgressTime = 0;
     this._lastProgressSaveMs = 0;
@@ -617,8 +630,24 @@ class VideoPlayer {
       this.hls = null;
     }
     if (this.shakaPlayer) {
-      this.shakaPlayer.destroy();
+      const oldShaka = this.shakaPlayer;
       this.shakaPlayer = null;
+      try {
+        const destroyRes = oldShaka.destroy();
+        if (destroyRes && typeof destroyRes.then === 'function') {
+          this._shakaDestroyPromise = destroyRes.catch(() => {}).finally(() => {
+            if (this._shakaDestroyPromise === wrapped) this._shakaDestroyPromise = null;
+          });
+          var wrapped = this._shakaDestroyPromise;
+        }
+      } catch (e) {}
+    }
+    if (this.video) {
+      try {
+        if (typeof this.video.pause === 'function') this.video.pause();
+        if (typeof this.video.removeAttribute === 'function') this.video.removeAttribute('src');
+        if (typeof this.video.load === 'function') this.video.load();
+      } catch (e) {}
     }
   }
 
@@ -637,6 +666,12 @@ class VideoPlayer {
     const isLive = Boolean(this.currentVideo && this.currentVideo.isLive);
     const resumeTime = resumeOverride !== null ? resumeOverride : this.getValidResumeTime(vidId, isLive);
     this.pendingResumeTime = resumeTime;
+    this._userPaused = false;
+
+    if (this._shakaDestroyPromise) {
+      await this._shakaDestroyPromise;
+      if (sessionId !== this.playbackSessionId) return;
+    }
 
     try {
       this.shakaPlayer = new shaka.Player(this.video);
@@ -718,9 +753,23 @@ class VideoPlayer {
         }
       });
 
-      // Load manifest directly at saved resumeTime so Shaka fetches target segments immediately
-      await this.shakaPlayer.load(manifestUrl, resumeTime > 0 ? resumeTime : null);
+      // Load manifest directly at saved resumeTime with a hard 12s timeout so hung streams fall back instead of black-screening
+      let loadTimer = null;
+      await Promise.race([
+        this.shakaPlayer.load(manifestUrl, resumeTime > 0 ? resumeTime : null).finally(() => {
+          if (loadTimer) { clearTimeout(loadTimer); loadTimer = null; }
+        }),
+        new Promise((_, reject) => {
+          loadTimer = setTimeout(() => reject(new Error('Shaka load timeout (12s)')), 12000);
+        })
+      ]);
       if (sessionId !== this.playbackSessionId || !this.shakaPlayer) return;
+
+      const loadedDur = this.getDuration();
+      if (loadedDur > 0 && resumeTime >= loadedDur - 10) {
+        this.pendingResumeTime = 0;
+        try { this.video.currentTime = 0; } catch (e) {}
+      }
 
       // Extract unique resolution tracks for quality modal (prefer VP9 over AV1 on LG C1, then higher bandwidth)
       const rawTracks = this.shakaPlayer.getVariantTracks();
@@ -786,18 +835,23 @@ class VideoPlayer {
       } else {
         const chosenLvl = this.availableLevels[this.currentLevelIndex] || this.availableLevels[0];
         const tag = this._getShakaCodecTag(chosenLvl && chosenLvl.codec);
-        this.app.showToast(`⚡ Аппаратный 4K ${tag} (без рывков) активен`);
+        this.app.showToast(`⚡ 4K ${tag}`);
       }
 
-      this.scheduleStallWatchdog();
+      this.scheduleStallWatchdog(true);
       await this.video.play();
       if (sessionId !== this.playbackSessionId) return;
       this.isPlaying = true;
       this.updatePlayBtn();
     } catch (err) {
       if (sessionId !== this.playbackSessionId) return;
-      console.warn('[Player] Shaka load failed, falling back:', err);
+      if (err && err.name === 'AbortError') return;
+      console.warn('[Player] Shaka load/play failed, falling back:', err);
       this._shakaFailedForSession = true;
+      if (this.shakaPlayer) {
+        try { this.shakaPlayer.destroy(); } catch (e) {}
+        this.shakaPlayer = null;
+      }
       const targetH = this.preferredQualityHeight !== undefined ? this.preferredQualityHeight : 2160;
       const streams = this.currentVideo && this.currentVideo.streams ? this.currentVideo.streams : {};
       if (!isLive && streams.mp4_2160 && targetH >= 2160) {
@@ -812,9 +866,11 @@ class VideoPlayer {
 
   playDirect(url, qualityLabel, resumeOverride = null) {
     this.cleanupEngines();
+    const sessionId = this.playbackSessionId;
     const vidId = this.currentVideo ? this.currentVideo.id : null;
     const isLive = Boolean(this.currentVideo && this.currentVideo.isLive);
     const resumeTime = resumeOverride !== null ? resumeOverride : this.getValidResumeTime(vidId, isLive);
+    this._userPaused = false;
 
     // Populate quality levels from direct MP4 streams so Quality Modal works cleanly
     const s = (this.currentVideo && this.currentVideo.streams) ? this.currentVideo.streams : {};
@@ -847,15 +903,26 @@ class VideoPlayer {
       this.pendingResumeTime = 0;
     }
 
-    this.scheduleStallWatchdog();
+    this.scheduleStallWatchdog(true);
     this.video.play().then(() => {
+      if (sessionId !== this.playbackSessionId) return;
       this.isPlaying = true;
       this.updatePlayBtn();
       if (resumeTime <= 0) {
         this.app.showToast(`⚡ Воспроизведение: ${qualityLabel}`);
       }
     }).catch(err => {
-      console.warn('[Player] Direct play error:', err);
+      if (sessionId !== this.playbackSessionId) return;
+      if (err && err.name === 'AbortError') return;
+      console.warn('[Player] Direct play error, trying fallback:', err);
+      const resumeAt = Math.floor(this.video.currentTime || this.pendingResumeTime || resumeTime || 0);
+      if (!this._directFallbackAttempted && s.hls && window.Hls && Hls.isSupported()) {
+        this._directFallbackAttempted = true;
+        this.app.showToast('Переключение на HLS поток...');
+        this.playHls(s.hls, isLive, resumeAt, this.preferredQualityHeight !== undefined ? this.preferredQualityHeight : 2160);
+      } else {
+        this.recoverExpiredStream(resumeAt);
+      }
     });
   }
 
@@ -867,6 +934,7 @@ class VideoPlayer {
     const resumeTime = resumeOverride !== null ? resumeOverride : this.getValidResumeTime(vidId, liveFlag);
     this.pendingResumeTime = resumeTime;
     this.networkRetryCount = 0;
+    this._userPaused = false;
 
     // Configured for smooth 4K hardware playback and reliable resume on LG webOS 6.x
     this.hls = new Hls({
@@ -893,6 +961,7 @@ class VideoPlayer {
 
     this.hls.loadSource(url);
     this.hls.attachMedia(this.video);
+    this.scheduleStallWatchdog(true);
 
     this.hls.on(Hls.Events.MANIFEST_PARSED, (event, data) => {
       if (sessionId !== this.playbackSessionId) return;
@@ -959,12 +1028,17 @@ class VideoPlayer {
         this.app.showToast(`⚡ Максимальное качество: ${this.qualityBadgeEl.textContent}`);
       }
 
-      this.scheduleStallWatchdog();
+      this.scheduleStallWatchdog(true);
       this.video.play().then(() => {
         if (sessionId !== this.playbackSessionId) return;
         this.isPlaying = true;
         this.updatePlayBtn();
-      }).catch(e => console.warn('[Player] Play promise error:', e));
+      }).catch(e => {
+        if (sessionId !== this.playbackSessionId) return;
+        if (e && e.name === 'AbortError') return;
+        console.warn('[Player] HLS play promise error, trying recovery:', e);
+        this.recoverExpiredStream(Math.floor(this.video.currentTime || this.pendingResumeTime || resumeTime || 0));
+      });
     });
 
     // Auto-select AAC stereo/multichannel track if multiple audio tracks are present
@@ -1081,7 +1155,8 @@ class VideoPlayer {
           this.hls.startLoad(this.video.currentTime || -1);
         } catch (e) {}
       }
-      this.scheduleStallWatchdog();
+      this._userPaused = false;
+      this.scheduleStallWatchdog(true);
       this.video.play().then(() => {
         this.isPlaying = true;
         this.updatePlayBtn();
@@ -1092,6 +1167,7 @@ class VideoPlayer {
         this.recoverExpiredStream(Math.floor(this.video.currentTime || this.pendingResumeTime || 0));
       });
     } else {
+      this._userPaused = true;
       this.clearStallWatchdog();
       this.video.pause();
       this.isPlaying = false;
@@ -1167,16 +1243,27 @@ class VideoPlayer {
     }
   }
 
-  hideOSD() {
-    clearTimeout(this.osdTimeout);
+  cancelSeek() {
     clearTimeout(this.seekCommitTimer);
     this.seekCommitTimer = null;
     clearTimeout(this.seekSafetyTimer);
     this.seekSafetyTimer = null;
-    this.osd.classList.add('hidden');
-    this.osd.classList.remove('seeking');
     this.isSeeking = false;
+    this.seekStreak = 0;
     if (this.seekBubble) this.seekBubble.style.display = 'none';
+    if (this.osd) this.osd.classList.remove('seeking');
+    if (this.video) {
+      const dur = this.getDuration();
+      if (dur > 0) this._updateSeekPreviewUI(this.video.currentTime || 0, dur);
+    }
+  }
+
+  hideOSD() {
+    clearTimeout(this.osdTimeout);
+    const hadPendingSeek = Boolean(this.seekCommitTimer || this.isSeeking);
+    this.cancelSeek();
+    if (hadPendingSeek && this.osd) this.osd.classList.remove('seeking');
+    this.osd.classList.add('hidden');
   }
 
   updatePlayBtn() {

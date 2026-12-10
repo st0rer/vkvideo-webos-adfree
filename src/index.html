@@ -22,7 +22,6 @@
         <img src="assets/icon.png" alt="VK Video" class="brand-icon">
         <div class="brand-title">
           <span>VK Видео</span>
-          <span class="badge-4k">4K</span>
         </div>
       </div>
 
@@ -68,7 +67,7 @@
           <div class="user-avatar" id="user-avatar">VK</div>
           <div class="user-info">
             <span class="user-name" id="user-name">Войти по QR</span>
-            <span class="user-status" id="user-status">Гостевой режим 4K</span>
+            <span class="user-status" id="user-status">Гостевой вход</span>
           </div>
         </div>
       </div>
@@ -84,6 +83,11 @@
   <div id="player-container" style="display: none;">
     <video id="native-player" webkit-playsinline></video>
 
+    <!-- Persistent Buffering Spinner (remains visible even when OSD fades out) -->
+    <div class="buffering-overlay">
+      <div class="center-buffering" id="osd-buffering"></div>
+    </div>
+
     <!-- Central Progressive Seek Bubble -->
     <div id="seek-bubble">
       <span id="seek-bubble-icon">⏩</span>
@@ -97,17 +101,11 @@
       <div class="osd-top">
         <div class="osd-video-info">
           <div class="osd-title" id="osd-video-title">Загрузка видео...</div>
-          <div class="osd-channel" id="osd-video-channel">VK Video</div>
+          <div class="osd-channel" id="osd-video-channel">VK Видео</div>
         </div>
         <div class="osd-badges">
-          <span class="adfree-live-badge">БЕЗ РЕКЛАМЫ</span>
-          <span class="active-quality-badge" id="osd-active-quality">4K UHD</span>
+          <span class="active-quality-badge" id="osd-active-quality">4K</span>
         </div>
-      </div>
-
-      <!-- Center Spinner -->
-      <div class="osd-center">
-        <div class="center-buffering" id="osd-buffering"></div>
       </div>
 
       <!-- Bottom Controls -->
@@ -131,13 +129,13 @@
               <svg id="play-btn-icon" viewBox="0 0 24 24"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>
               <span id="play-btn-text">Пауза</span>
             </button>
-            <button class="player-btn focusable" id="btn-rewind">
+            <button class="player-btn focusable" id="btn-rewind" aria-label="Назад 10 сек">
               <svg viewBox="0 0 24 24"><path d="M11 18V6l-8.5 6 8.5 6zm.5-6l8.5 6V6l-8.5 6z"/></svg>
-              <span>-10s</span>
+              <span>−10с</span>
             </button>
-            <button class="player-btn focusable" id="btn-forward">
+            <button class="player-btn focusable" id="btn-forward" aria-label="Вперёд 10 сек">
               <svg viewBox="0 0 24 24"><path d="M4 18l8.5-6L4 6v12zm9-12v12l8.5-6L13 6z"/></svg>
-              <span>+10s</span>
+              <span>+10с</span>
             </button>
           </div>
 
@@ -150,9 +148,9 @@
               <svg viewBox="0 0 24 24"><path d="M20.38 8.57l-1.23 1.85a8 8 0 0 1-.22 7.58H5.07A8 8 0 0 1 15.58 6.85l1.85-1.23A10 10 0 0 0 3.35 19a2 2 0 0 0 1.72 1h13.85a2 2 0 0 0 1.74-1 10 10 0 0 0-.28-10.43zM10.59 15.41a2 2 0 1 0 2.83-2.83l-4-4-1.41 1.41 2.58 2.59z"/></svg>
               <span>Скорость</span>
             </button>
-            <button class="player-btn focusable" id="btn-close-player" style="background: rgba(248, 81, 73, 0.25); border-color: #f85149;">
+            <button class="player-btn player-btn-close focusable" id="btn-close-player">
               <svg viewBox="0 0 24 24"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
-              <span>Закрыть</span>
+              <span>Выход</span>
             </button>
           </div>
         </div>
@@ -189,7 +187,7 @@
           <span style="display:flex; align-items:center; gap:12px;">▶ Воспроизвести</span>
         </button>
         <button class="option-btn focusable" id="ctx-btn-channel">
-          <span style="display:flex; align-items:center; gap:12px;">📺 Перейти на канал (<span id="ctx-channel-name">Канал</span>)</span>
+          <span>📺 Перейти на канал (<span id="ctx-channel-name">Канал</span>)</span>
         </button>
         <button class="option-btn focusable" id="ctx-btn-subscribe">
           <span style="display:flex; align-items:center; gap:12px;" id="ctx-subscribe-text">➕ Подписаться на канал</span>
@@ -208,8 +206,7 @@
   <div class="modal-overlay" id="profiles-modal">
     <div class="modal-card" style="min-width: 720px; max-width: 860px; padding: 30px;">
       <div class="modal-title" style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 8px;">
-        <span>Профили пользователей</span>
-        <span style="font-size:16px; color:var(--text-muted); font-weight:normal;">VK Video 4K</span>
+        <span>Профили</span>
       </div>
       <div style="color:var(--text-muted); font-size:16px; margin-bottom: 20px;">
         Переключайтесь между аккаунтами со своими рекомендациями, подписками и историей
@@ -219,7 +216,7 @@
       </div>
       <div style="display:flex; gap:14px; justify-content:flex-end;">
         <button class="player-btn focusable" id="btn-add-profile" style="font-size:17px; padding:12px 24px; background:var(--accent-color); color:#fff; border-radius:12px;">
-          ➕ Добавить пользователя
+          + Добавить пользователя
         </button>
         <button class="player-btn focusable" id="btn-close-profiles" style="font-size:17px; padding:12px 24px; background:#2d333b; border-radius:12px;">
           ✕ Закрыть

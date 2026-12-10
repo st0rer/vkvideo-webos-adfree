@@ -305,4 +305,76 @@ describe('Spatial Navigation & LG Remote Tests', () => {
         assert.equal(rewindClicked, 1, 'OK on btn-rewind while paused must trigger rewind');
         assert.equal(togglePlayCalled, 0, 'OK on btn-rewind while paused must not call togglePlay');
     });
+
+    test('9. Player OSD standard remote behavior: Down wakes/hides OSD, OK with hidden OSD toggles play, Space/MediaPlayPause toggles play', async () => {
+        const localEnv = setupMockEnvironment();
+        await import('../src/js/navigation.js');
+        const SpatialNavigation = globalThis.SpatialNavigation;
+
+        const sidebar = localEnv.doc.getElementById('sidebar');
+        localEnv.root.appendChild(sidebar);
+
+        const playerContainer = new MockElement('div', 'player-container');
+        playerContainer.style.display = 'block';
+        const osd = new MockElement('div', 'player-osd', 'hidden');
+        const playBtn = new MockElement('button', 'btn-play-pause', 'player-btn focusable');
+        const closeBtn = new MockElement('button', 'btn-close-player', 'player-btn focusable');
+        let closeClicked = 0;
+        closeBtn.addEventListener('click', () => { closeClicked++; });
+        playerContainer.appendChild(osd);
+        osd.appendChild(playBtn);
+        osd.appendChild(closeBtn);
+        localEnv.root.appendChild(playerContainer);
+
+        let toggleCount = 0;
+        let wakeCount = 0;
+        let hideCount = 0;
+        const mockApp = {
+            currentSection: 'home',
+            isModalOpen: () => false,
+            player: {
+                container: playerContainer,
+                osd,
+                playBtn,
+                isSeeking: false,
+                seekCommitTimer: null,
+                video: { paused: true },
+                togglePlay: () => { toggleCount++; },
+                wakeOSD: () => { wakeCount++; osd.classList.remove('hidden'); },
+                hideOSD: () => { hideCount++; osd.classList.add('hidden'); }
+            }
+        };
+
+        const realNav = new SpatialNavigation(mockApp);
+        // Even if focus stayed on btn-close-player while OSD faded out, pressing OK must togglePlay, NOT exit
+        realNav.setFocus(closeBtn, false);
+        realNav.handleKeyDown({ keyCode: 13, preventDefault: () => {} });
+        assert.equal(closeClicked, 0, 'OK while OSD hidden must never activate stale close button');
+        assert.equal(toggleCount, 1, 'OK while OSD hidden must toggle play/pause');
+
+        // Down while OSD hidden wakes OSD & focuses playBtn
+        realNav.handleKeyDown({ keyCode: 40, preventDefault: () => {} });
+        assert.equal(wakeCount, 1, 'Down while OSD hidden must wake OSD');
+        assert.equal(realNav.currentFocused, playBtn, 'Down while OSD hidden must focus play button');
+
+        // Down again while OSD visible on bottom bar hides OSD
+        realNav.handleKeyDown({ keyCode: 40, preventDefault: () => {} });
+        assert.equal(hideCount, 1, 'Down while OSD visible on buttons must hide OSD');
+
+        // Space (32) and MediaPlayPause (179) toggle playback
+        realNav.handleKeyDown({ keyCode: 32, target: { tagName: 'DIV' }, preventDefault: () => {} });
+        realNav.handleKeyDown({ keyCode: 179, preventDefault: () => {} });
+        assert.equal(toggleCount, 3, 'Space and MediaPlayPause must toggle playback');
+
+        // Post-seek Right key when OSD is open on bottom bar navigates buttons instead of re-entering seek mode
+        localEnv.elements.set('btn-play-pause', playBtn);
+        localEnv.elements.set('btn-close-player', closeBtn);
+        mockApp.player.isSeeking = true; // e.g. safety timer still pending after commitSeekNow()
+        mockApp.player.seekCommitTimer = null;
+        osd.classList.remove('hidden');
+        realNav.setFocus(playBtn, false);
+        realNav.handleKeyDown({ keyCode: 39, preventDefault: () => {} });
+        assert.equal(realNav.currentFocused && realNav.currentFocused.id, 'btn-rewind', 'Right on OSD button after committed seek must navigate to next button (btn-rewind)');
+        assert.equal(mockApp.player.isSeeking, false, 'Navigating OSD buttons must clear post-seek safety flag');
+    });
 });

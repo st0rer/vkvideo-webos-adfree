@@ -737,3 +737,103 @@ test('VideoPlayer - prioritizes VP9 (dash_webm) over AV1 and routes H.264 4K VOD
     delete win.shaka;
   }
 });
+
+test('VideoPlayer - black-screen prevention: Direct play() rejection falls back to HLS, watchdog arms on paused startup, and Shaka waits for prior destroy()', async () => {
+  const app = new MockApp();
+  const player = new VideoPlayer(app);
+  const origPlay = player.video.play;
+
+  try {
+    // 1. Direct MP4 play() rejection (non-AbortError) must fall back to HLS instead of leaving a black screen
+    player.video.paused = true;
+    let rejectNextPlay = true;
+    player.video.play = () => {
+      if (rejectNextPlay) {
+        rejectNextPlay = false;
+        const err = new Error('NotSupportedError');
+        err.name = 'NotSupportedError';
+        return Promise.reject(err);
+      }
+      return Promise.resolve();
+    };
+
+    player.loadAndPlay({
+      id: '-1001_1',
+      title: 'Direct Play Reject Test',
+      streams: {
+        mp4_2160: 'https://cdn.vk.com/broken4k.mp4',
+        hls: 'https://cdn.vk.com/recover.m3u8'
+      }
+    });
+    assert.ok(player.stallWatchdogTimer, 'Startup stall watchdog must arm even when video.paused is true initially');
+    await new Promise(r => setTimeout(r, 20));
+    assert.ok(player.hls, 'Failed Direct MP4 play() must fall back to HLS automatically');
+    player.close();
+
+    // 2. Async shaka.destroy() must settle before next new shaka.Player() is created
+    const events = [];
+    let resolveDestroy = null;
+    class AsyncDestroyShaka {
+      static isBrowserSupported() { return true; }
+      constructor() { events.push('construct'); }
+      configure() {}
+      getNetworkingEngine() { return { registerRequestFilter() {} }; }
+      addEventListener() {}
+      async load() { events.push('load'); }
+      getVariantTracks() {
+        return [{ id: 1, height: 2160, width: 3840, bandwidth: 9000000, videoCodec: 'vp09.00.50.08', active: true }];
+      }
+      selectVariantTrack() {}
+      destroy() {
+        events.push('destroy_start');
+        return new Promise(res => {
+          resolveDestroy = () => {
+            events.push('destroy_end');
+            res();
+          };
+        });
+      }
+    }
+
+    globalThis.shaka = { Player: AsyncDestroyShaka };
+    win.shaka = globalThis.shaka;
+    player.video.play = () => Promise.resolve();
+
+    await player.loadAndPlay({
+      id: '-1001_2',
+      title: 'First Shaka Video',
+      streams: { dash_webm: 'https://cdn.vk.com/first.mpd' }
+    });
+    await new Promise(r => setTimeout(r, 10));
+
+    // Start second Shaka video while first destroy() is pending
+    const p2 = player.loadAndPlay({
+      id: '-1001_3',
+      title: 'Second Shaka Video',
+      streams: { dash_webm: 'https://cdn.vk.com/second.mpd' }
+    });
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(events.filter(e => e === 'construct').length, 1, 'Must wait for prior Shaka destroy() before constructing next Player');
+    resolveDestroy();
+    await p2;
+    await new Promise(r => setTimeout(r, 10));
+    assert.deepEqual(events, ['construct', 'load', 'destroy_start', 'destroy_end', 'construct', 'load']);
+
+    // 3. cancelSeek cancels pending seek timer without jumping video position
+    player.video.duration = 1000;
+    player.video.currentTime = 200;
+    player.seekAccelerated(1);
+    assert.equal(player.isSeeking, true);
+    assert.ok(player.seekCommitTimer);
+    player.cancelSeek();
+    assert.equal(player.isSeeking, false);
+    assert.equal(player.seekCommitTimer, null);
+    await new Promise(r => setTimeout(r, 700));
+    assert.equal(player.video.currentTime, 200, 'Cancelled seek must not mutate currentTime');
+  } finally {
+    player.video.play = origPlay;
+    player.close();
+    delete globalThis.shaka;
+    delete win.shaka;
+  }
+});

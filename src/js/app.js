@@ -287,6 +287,7 @@ class VKVideoApp {
   openProfilesModal() {
     const modal = document.getElementById('profiles-modal');
     if (!modal) return;
+    this._saveModalReturnFocus();
     this.renderProfilesList();
     modal.style.display = 'flex';
 
@@ -487,7 +488,7 @@ class VKVideoApp {
       }
     } else {
       nameEl.textContent = 'Войти по QR';
-      statusEl.textContent = 'Гостевой режим 4K';
+      statusEl.textContent = 'Гостевой вход';
       avatarEl.textContent = 'VK';
     }
   }
@@ -615,11 +616,8 @@ class VKVideoApp {
     content.innerHTML = `
       <div class="section-header">
         <div class="section-title">
-          <span>${isAuth ? (safeUser ? `Для вас, ${safeUser}` : 'Для вас') : 'Тренды и рекомендации'}</span>
-          <span class="badge-4k">4K UHD</span>
-          <span class="badge-adfree">БЕЗ РЕКЛАМЫ</span>
+          <span>${isAuth ? (safeUser ? `Для вас · ${safeUser}` : 'Для вас') : 'Рекомендации'}</span>
         </div>
-        <div class="section-subtitle">${isAuth ? 'Самые просматриваемые каналы, свежие видео и похожие рекомендации' : 'Автоматическое аппаратное воспроизведение в максимальном разрешении'}</div>
       </div>
       <div class="video-grid" id="video-grid"></div>
     `;
@@ -772,13 +770,12 @@ class VKVideoApp {
       content.innerHTML = `
         <div class="section-header">
           <div class="section-title">
-            <span>Мои подписки</span>
+            <span>Подписки</span>
           </div>
-          <div class="section-subtitle">Для доступа к подпискам войдите в свой аккаунт VK</div>
         </div>
-        <div style="background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.08); border-radius: 20px; padding: 50px; max-width: 800px; display: flex; flex-direction: column; gap: 24px;">
-          <div style="font-size: 24px; color: #f0f6fc;">Смотрите видео из ваших любимых сообществ и каналов на большом экране 4K</div>
-          <button class="player-btn focusable" id="subs-login-btn" style="background: #0077ff; padding: 18px 40px; font-size: 22px; width: fit-content;">⚡ Войти по QR-коду</button>
+        <div style="background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.08); border-radius: 20px; padding: 44px; max-width: 760px; display: flex; flex-direction: column; gap: 22px;">
+          <div style="font-size: 24px; color: #f0f6fc;">Войдите в аккаунт VK, чтобы видеть новые видео ваших каналов</div>
+          <button class="player-btn focusable" id="subs-login-btn" style="background: #0077ff; padding: 16px 36px; font-size: 20px; width: fit-content;">Войти по QR-коду</button>
         </div>
       `;
       const btn = document.getElementById('subs-login-btn');
@@ -792,20 +789,17 @@ class VKVideoApp {
     content.innerHTML = `
       <div class="section-header">
         <div class="section-title">
-          <span>Мои подписки</span>
-          <span class="badge-4k">4K UHD</span>
+          <span>Подписки</span>
         </div>
-        <div class="section-subtitle">Каналы и свежие видео ваших подписок</div>
       </div>
 
       <div class="subscriptions-channels-section">
-        <div class="channels-carousel-title">Каналы и сообщества</div>
         <div class="channels-carousel" id="subs-channels-row">
           <div style="color:var(--text-muted); font-size: 18px; padding: 10px;">Загрузка каналов...</div>
         </div>
       </div>
 
-      <div class="feed-section-title" style="margin-top: 25px; margin-bottom: 15px; font-size: 26px; font-weight: 700;">Новые видео из ваших подписок</div>
+      <div class="feed-section-title" style="margin-top: 12px; margin-bottom: 10px; font-size: 24px; font-weight: 700;">Новые видео</div>
       <div class="video-grid" id="subs-feed-grid"></div>
     `;
 
@@ -943,8 +937,7 @@ class VKVideoApp {
 
     content.innerHTML = `
       <div class="section-header">
-        <div class="section-title">Категории контента</div>
-        <div class="section-subtitle">Выберите интересующую тематику видео</div>
+        <div class="section-title">Категории</div>
       </div>
       <div class="video-grid" id="cat-grid" style="grid-template-columns: repeat(4, 1fr); gap: 24px; align-content: start; grid-auto-rows: max-content;">
         ${categories.map(c => `
@@ -985,10 +978,9 @@ class VKVideoApp {
     content.innerHTML = `
       <div class="section-header">
         <div class="section-title">
-          <span>Категория: ${this.escapeHtml(resolvedTitle)}</span>
-          <button class="player-btn focusable" id="cat-back-btn" style="font-size: 16px; padding: 6px 16px; margin-left: 15px;">⬅ Назад к категориям</button>
+          <span>${this.escapeHtml(resolvedTitle)}</span>
+          <button class="player-btn focusable" id="cat-back-btn" style="font-size: 16px; padding: 8px 18px; margin-left: 12px;">← Категории</button>
         </div>
-        <div class="section-subtitle">Полноформатные видео в высоком разрешении без коротких клипов</div>
       </div>
       <div class="video-grid" id="video-grid"></div>
     `;
@@ -1370,14 +1362,14 @@ class VKVideoApp {
     const content = document.getElementById('main-content');
     content.innerHTML = `
       <div class="section-header">
-        <div class="section-title">Воспроизвести по ссылке или ID</div>
-        <div class="section-subtitle">Вставьте прямую ссылку VK Video или идентификатор вида -22822305_456241859</div>
+        <div class="section-title">По ссылке или ID</div>
+        <div class="section-subtitle">Ссылка VK Видео или ID вида -22822305_456241859</div>
       </div>
-      <div style="background:#161b22; padding: 40px; border-radius: 20px; max-width: 900px; display:flex; flex-direction:column; gap:25px;">
-        <input type="text" id="direct-input" class="focusable" placeholder="Например: -22822305_456241859 или vk.com/video..." style="background:#21262d; border:2px solid rgba(255,255,255,0.15); color:#fff; font-size:22px; padding:18px 24px; border-radius:14px; width:100%;">
-        <div style="display:flex; gap:15px;">
-          <button class="player-btn focusable" id="direct-play-btn" style="background:#0077ff; padding:16px 36px; font-size:20px;">⚡ Запустить в 4K</button>
-          <button class="player-btn focusable" id="demo-4k-btn" style="background:#21262d; padding:16px 25px; font-size:18px;">Вставить демо 4K видео</button>
+      <div style="background:#161b22; padding: 36px; border-radius: 20px; max-width: 880px; display:flex; flex-direction:column; gap:22px;">
+        <input type="text" id="direct-input" class="focusable" placeholder="vk.com/video... или -22822305_456241859" style="background:#21262d; border:2px solid rgba(255,255,255,0.15); color:#fff; font-size:22px; padding:18px 24px; border-radius:14px; width:100%;">
+        <div style="display:flex; gap:14px;">
+          <button class="player-btn focusable" id="direct-play-btn" style="background:#0077ff; padding:14px 32px; font-size:20px;">Воспроизвести</button>
+          <button class="player-btn focusable" id="demo-4k-btn" style="background:#21262d; padding:14px 24px; font-size:18px;">Демо 4K</button>
         </div>
       </div>
     `;
@@ -1426,8 +1418,10 @@ class VKVideoApp {
     const content = document.getElementById('main-content');
     content.innerHTML = `
       <div class="section-header">
-        <div class="section-title">Избранное</div>
-        <div class="section-subtitle">${this.favorites.length} сохраненных видео</div>
+        <div class="section-title">
+          <span>Избранное</span>
+          <span class="section-count">${this.favorites.length}</span>
+        </div>
       </div>
       <div class="video-grid" id="video-grid"></div>
     `;
@@ -1447,11 +1441,8 @@ class VKVideoApp {
     const showGuestClearBtn = !isAuth && Array.isArray(this.history) && this.history.length > 0;
     content.innerHTML = `
       <div class="section-header section-header-row">
-        <div>
-          <div class="section-title">История просмотров</div>
-          ${isAuth ? '<div class="section-subtitle">Единая история просмотров VK Видео (синхронизируется между ТВ, телефоном и ПК)</div>' : ''}
-        </div>
-        ${showGuestClearBtn ? '<button class="player-btn focusable" id="clear-hist-btn" style="font-size:16px; flex-shrink:0;">Очистить историю</button>' : ''}
+        <div class="section-title">История</div>
+        ${showGuestClearBtn ? '<button class="player-btn focusable" id="clear-hist-btn" style="font-size:16px; padding:8px 18px; flex-shrink:0;">Очистить</button>' : ''}
       </div>
       <div class="video-grid" id="video-grid"></div>
     `;
@@ -1599,9 +1590,8 @@ class VKVideoApp {
                ${isTopViewport ? 'loading="eager" fetchpriority="high"' : 'loading="lazy"'} 
                onerror="this.src='assets/splashBackground.png'">
           <div class="card-badges-row">
-            ${video.isLive ? '<span class="badge-overlay-live">🔴 LIVE</span>' : ''}
-            ${video.is4K && !video.isLive ? '<span class="badge-overlay-4k">4K UHD</span>' : ''}
-            ${video.isHD && !video.is4K && !video.isLive ? '<span class="badge-overlay-fhd">1080p</span>' : ''}
+            ${video.isLive ? '<span class="badge-overlay-live">LIVE</span>' : ''}
+            ${video.is4K && !video.isLive ? '<span class="badge-overlay-4k">4K</span>' : ''}
           </div>
           <span class="duration-badge">${video.isLive ? 'В ЭФИРЕ' : this.escapeHtml(video.duration)}</span>
           ${progressPercent > 2 ? `<div class="card-progress-bar"><div class="card-progress-fill" style="width: ${progressPercent}%"></div></div>` : ''}
@@ -1672,7 +1662,7 @@ class VKVideoApp {
   async launchVideoById(videoId, fallbackAuthor = '') {
     if (!videoId) return;
     const reqId = (this._playRequestId = (this._playRequestId || 0) + 1);
-    this.showToast('Загрузка видеопотока 4K...');
+    this.showToast('Загрузка видео...');
     try {
       const details = await this.api.getVideoDetails(videoId);
       if (reqId !== this._playRequestId) return;
@@ -2048,6 +2038,7 @@ class VKVideoApp {
   openVideoContextMenu(video) {
     const modal = document.getElementById('video-context-modal');
     if (!modal) return;
+    this._saveModalReturnFocus();
 
     this.selectedContextVideo = video;
     this.contextModalOpenTime = Date.now();
@@ -2201,11 +2192,10 @@ class VKVideoApp {
     content.innerHTML = `
       <div class="section-header">
         <div class="section-title">
-          <span>📺 Канал: ${safeChannel}</span>
-          <button class="player-btn focusable" id="channel-back-btn" style="font-size: 16px; padding: 6px 16px; margin-left: 15px;">⬅ Назад</button>
-          ${canSubscribe ? `<button class="player-btn focusable" id="channel-sub-btn" style="font-size: 16px; padding: 6px 18px; margin-left: 6px;">${subLabel}</button>` : ''}
+          <span>${safeChannel}</span>
+          <button class="player-btn focusable" id="channel-back-btn" style="font-size: 16px; padding: 8px 18px; margin-left: 12px;">← Назад</button>
+          ${canSubscribe ? `<button class="player-btn focusable" id="channel-sub-btn" style="font-size: 16px; padding: 8px 18px; margin-left: 6px;">${subLabel}</button>` : ''}
         </div>
-        <div class="section-subtitle">Полноформатные видео канала без рекламы и шортсов</div>
       </div>
       <div class="video-grid" id="video-grid"></div>
     `;
@@ -2271,7 +2261,7 @@ class VKVideoApp {
       if ((!channelName || channelName === 'Канал') && videos && videos.length > 0 && videos[0].author) {
         this.currentChannel.channelName = videos[0].author;
         const titleSpan = content.querySelector('.section-title span');
-        if (titleSpan) titleSpan.textContent = `📺 Канал: ${videos[0].author}`;
+        if (titleSpan) titleSpan.textContent = videos[0].author;
       }
       grid.innerHTML = '';
       if (!videos || videos.length === 0) {
@@ -2335,6 +2325,7 @@ class VKVideoApp {
     const refreshBtn = document.getElementById('btn-refresh-qr');
 
     if (!modal) return;
+    this._saveModalReturnFocus();
     modal.style.display = 'flex';
 
     const now = Date.now();
@@ -2480,6 +2471,7 @@ class VKVideoApp {
   openQualityModal() {
     const modal = document.getElementById('quality-modal');
     const list = document.getElementById('quality-options-list');
+    this._saveModalReturnFocus();
     list.innerHTML = '';
 
     const levels = this.player.availableLevels;
@@ -2515,21 +2507,18 @@ class VKVideoApp {
           const codecStr = typeof lvl.codec === 'string' ? lvl.codec.toLowerCase() : '';
           if (isShaka) {
             const codecLabel = (codecStr.includes('vp09') || codecStr.includes('vp9')) ? 'VP9' : 'AV1';
-            label = `4K Ultra HD (2160p) [${codecLabel}]`;
-            tag = `<span class="badge-4k" style="background:#16a34a;color:#fff;">4K ${codecLabel} ПЛАВНО</span>`;
-          } else if (lvl.url) {
-            label = '4K Ultra HD (2160p)';
-            tag = '<span class="badge-4k" style="background:#16a34a;color:#fff;">4K MP4 ПЛАВНО</span>';
+            label = `4K (2160p) · ${codecLabel}`;
+            tag = `<span class="badge-4k" style="background:rgba(22,163,74,0.22);border-color:rgba(74,222,128,0.45);color:#4ade80;">${codecLabel}</span>`;
           } else {
-            label = '4K Ultra HD (2160p)';
-            tag = '<span class="badge-4k" style="background:#dc2626;color:#fff;">MAX 4K</span>';
+            label = '4K (2160p)';
+            tag = '<span class="badge-4k" style="background:rgba(245,176,65,0.16);border-color:rgba(245,176,65,0.45);color:#f5c469;">UHD</span>';
           }
         } else if (is2k) {
-          label = '2K Quad HD (1440p)';
-          tag = '<span class="badge-4k" style="background:#16a34a;color:#fff;">60fps РЕКОМЕНДУЕТСЯ</span>';
+          label = '2K (1440p)';
+          tag = '<span class="badge-4k" style="background:rgba(255,255,255,0.08);border-color:rgba(255,255,255,0.2);color:#c9d1d9;">QHD</span>';
         } else if (is1080) {
-          label = 'Full HD (1080p)';
-          tag = '<span class="badge-4k" style="background:#2563eb;color:#fff;">60fps ПЛАВНО</span>';
+          label = '1080p';
+          tag = '<span class="badge-4k" style="background:rgba(255,255,255,0.08);border-color:rgba(255,255,255,0.2);color:#c9d1d9;">FHD</span>';
         }
 
         const isActive = this.player.currentLevelIndex !== -1 && currentActiveLvl && currentActiveLvl.height === lvl.height;
@@ -2567,6 +2556,7 @@ class VKVideoApp {
   openSpeedModal() {
     const modal = document.getElementById('speed-modal');
     const list = document.getElementById('speed-options-list');
+    this._saveModalReturnFocus();
     list.innerHTML = '';
 
     const speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
@@ -2590,15 +2580,28 @@ class VKVideoApp {
     return Array.from(document.querySelectorAll('.modal-overlay')).some(m => m.style.display === 'flex');
   }
 
+  _saveModalReturnFocus() {
+    if (!this.isModalOpen() && this.nav && this.nav.currentFocused && !this.nav.currentFocused.closest('.modal-overlay')) {
+      this._modalReturnFocusEl = this.nav.currentFocused;
+    }
+  }
+
   closeAllModals() {
     // Keep background qrPollTimer alive if user closes modal while confirming on phone
     document.querySelectorAll('.modal-overlay').forEach(m => {
       m.style.display = 'none';
       m.style.pointerEvents = 'auto';
     });
+    const returnEl = this._modalReturnFocusEl;
+    this._modalReturnFocusEl = null;
     if (this.player.container.style.display !== 'none') {
       this.player.wakeOSD(4500);
-      this.nav.setFocus(document.getElementById('btn-play-pause'));
+      const target = (returnEl && this.player.container.contains(returnEl) && returnEl.offsetParent !== null)
+        ? returnEl
+        : document.getElementById('btn-play-pause');
+      this.nav.setFocus(target);
+    } else if (returnEl && document.body.contains(returnEl) && returnEl.offsetParent !== null) {
+      this.nav.setFocus(returnEl);
     } else {
       this.focusCurrentSection();
     }
@@ -2611,6 +2614,14 @@ class VKVideoApp {
       return;
     }
     if (this.player.container.style.display !== 'none') {
+      if (this.player.isSeeking || this.player.seekCommitTimer) {
+        if (typeof this.player.cancelSeek === 'function') this.player.cancelSeek();
+        return;
+      }
+      if (this.player.osd && !this.player.osd.classList.contains('hidden')) {
+        this.player.hideOSD();
+        return;
+      }
       this.player.close();
       return;
     }
