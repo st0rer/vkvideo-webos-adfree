@@ -1444,3 +1444,66 @@ test('VKApi - server history sync reads Library "История просмотр
     { method: 'video.removeViewingHistoryRecords', params: { video_ids: '-555_901' } }
   );
 });
+
+test('VKApi - getServerWatchHistory upgrades cached Home SmartTV context in parallel without re-fetching Home links', async () => {
+  const api = new VKApi();
+  api.setToken('mock_upgrade_hist_token');
+  const now = Math.floor(Date.now() / 1000);
+  const calls = [];
+
+  api.callMethod = async (method, params) => {
+    calls.push(method);
+    if (method === 'catalog.getVideoSmartTV') {
+      return {
+        catalog: {
+          sections: [
+            { id: 'sec_main', title: 'Главная', url: 'https://vkvideo.ru' },
+            { id: 'sec_lib', title: 'Библиотека', icon: 'my' }
+          ]
+        }
+      };
+    }
+    if (method === 'catalog.getSectionBlocksLinks') {
+      return {
+        blocks: [
+          { block_id: 'blk_all', title: 'Все' },
+          { block_id: 'blk_cw', title: 'Продолжить просмотр' }
+        ],
+        first_block_data: {
+          videos: [{ id: 11, owner_id: -100, title: 'Видео из Все', duration: 1200, width: 1920, height: 1080, date: now }]
+        }
+      };
+    }
+    if (method === 'catalog.getSection' && params.section_id === 'sec_lib') {
+      return { section: { subsections: [{ id: 'sec_hist', title: 'История просмотра', icon: 'history' }] } };
+    }
+    if (method === 'catalog.getSection' && params.section_id === 'sec_hist') {
+      return {
+        videos: [{ id: 22, owner_id: -200, title: 'Из полной истории', duration: 1800, width: 1920, height: 1080, date: now - 100 }]
+      };
+    }
+    if (method === 'catalog.getBlockItems' && params.block_id === 'blk_cw') {
+      return {
+        videos: [{ id: 33, owner_id: -300, title: 'Недосмотренное видео', duration: 2400, viewed_duration: 600, width: 1920, height: 1080, date: now - 50 }]
+      };
+    }
+    return {};
+  };
+
+  // 1. Home calls compact context (limit 12)
+  const homeCtx = await api.getSmartTVServerContext(false, 12);
+  assert.equal(homeCtx.personalFeedVideos.length, 1);
+  calls.length = 0;
+
+  // 2. Opening History upgrades without re-calling getVideoSmartTV or getSectionBlocksLinks
+  const fullHist = await api.getServerWatchHistory(40);
+  assert.equal(fullHist.length, 2);
+  assert.ok(!calls.includes('catalog.getVideoSmartTV'), 'Must not re-fetch SmartTV sections');
+  assert.ok(!calls.includes('catalog.getSectionBlocksLinks'), 'Must not re-fetch Home section blocks links');
+
+  // 3. Subsequent History open hits in-memory cache with 0 API calls
+  calls.length = 0;
+  const cachedHist = await api.getServerWatchHistory(40);
+  assert.equal(cachedHist.length, 2);
+  assert.equal(calls.length, 0, 'Repeat getServerWatchHistory should return instantaneously from cache');
+});

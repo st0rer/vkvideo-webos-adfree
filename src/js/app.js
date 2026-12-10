@@ -28,6 +28,9 @@ class VKVideoApp {
     this.subsFeedCache = null;
     this.subsChannelsCache = null;
     this.subsCacheTime = 0;
+    this.serverHistoryCache = null;
+    this.serverHistoryCacheTime = 0;
+    this._warmedThumbUrls = new Set();
 
     // Subsystems
     this.player = new (window.VideoPlayer || VideoPlayer)(this);
@@ -186,6 +189,8 @@ class VKVideoApp {
     this.subsCacheTime = 0;
     this._prefetchedSubsBatch = null;
     this._prefetchSubsPromise = null;
+    this.serverHistoryCache = null;
+    this.serverHistoryCacheTime = 0;
     this.userSubscribedIds = new Set();
   }
 
@@ -255,6 +260,7 @@ class VKVideoApp {
       localStorage.removeItem(`vk_subs_channels_cache_user_${userId}`);
       localStorage.removeItem(`vk_subs_feed_cache_user_${userId}`);
       localStorage.removeItem(`vk_subscriptions_feed_cache_auth_user_${userId}`);
+      localStorage.removeItem(`vk_server_hist_cache_user_${userId}`);
     } catch (e) {}
 
     if (String(this.activeUserId) === String(userId)) {
@@ -268,6 +274,8 @@ class VKVideoApp {
           localStorage.removeItem('vk_active_user_id');
         } catch (e) {}
         this.history = [];
+        this.serverHistoryCache = null;
+        this.serverHistoryCacheTime = 0;
         this.favorites = [];
         this.watchProgress = {};
         this.updateUserCard();
@@ -655,6 +663,7 @@ class VKVideoApp {
       this.renderVideoCards(grid, cachedVideos);
       this.focusCurrentSection();
       this.scheduleHomePrefetch();
+      if (isAuth) this.scheduleHistoryPrefetch();
       hasRenderedCache = true;
     } else {
       this.renderSkeletons(grid, 8);
@@ -718,6 +727,7 @@ class VKVideoApp {
               }
             }
             this.scheduleHomePrefetch();
+            if (isAuth) this.scheduleHistoryPrefetch();
           }
         }
       } catch (err) {
@@ -1433,11 +1443,46 @@ class VKVideoApp {
     }
   }
 
+  scheduleHistoryPrefetch() {
+    clearTimeout(this._historyPrefetchTimer);
+    if (!this.api.isAuthorized()) return;
+    const now = Date.now();
+    if (this.serverHistoryCache && (now - (this.serverHistoryCacheTime || 0) < 60000)) return;
+    const userSuffix = this.activeUserId ? `user_${this.activeUserId}` : 'guest';
+    this._historyPrefetchTimer = setTimeout(async () => {
+      if (!this.api.isAuthorized()) return;
+      try {
+        const serverHistory = await this.api.getServerWatchHistory(40);
+        const merged = this.api.mergeHistories(this.history, serverHistory);
+        this.serverHistoryCache = merged;
+        this.serverHistoryCacheTime = Date.now();
+        try {
+          localStorage.setItem(`vk_server_hist_cache_${userSuffix}`, JSON.stringify(merged.slice(0, 60)));
+        } catch (e) {}
+        this.prewarmVideoListThumbnails(merged, 16);
+      } catch (e) {}
+    }, 1500);
+  }
+
+  _syncServerProgressMap(srvProgMap) {
+    if (!srvProgMap || typeof srvProgMap !== 'object') return false;
+    let changed = false;
+    for (const [vidId, srvProg] of Object.entries(srvProgMap)) {
+      if (!this.watchProgress[vidId] || (!this.watchProgress[vidId].currentTime && srvProg.currentTime > 15)) {
+        this.watchProgress[vidId] = { ...srvProg };
+        changed = true;
+      }
+    }
+    if (changed) this.saveUserScopedData('watch_progress', this.watchProgress);
+    return changed;
+  }
+
   async renderHistory() {
     const histSeq = (this._histRenderSeq = (this._histRenderSeq || 0) + 1);
-    this.initThumbnailObserver();
     const content = document.getElementById('main-content');
     const isAuth = this.api.isAuthorized();
+    const userSuffix = this.activeUserId ? `user_${this.activeUserId}` : 'guest';
+    const histCacheKey = isAuth ? `vk_server_hist_cache_${userSuffix}` : null;
     const showGuestClearBtn = !isAuth && Array.isArray(this.history) && this.history.length > 0;
     content.innerHTML = `
       <div class="section-header section-header-row">
@@ -1464,6 +1509,8 @@ class VKVideoApp {
           return;
         }
         this.history = [];
+        this.serverHistoryCache = null;
+        this.serverHistoryCacheTime = 0;
         this.saveUserScopedData('history', []);
         await this.renderHistory();
         this.focusCurrentSection();
@@ -1472,8 +1519,31 @@ class VKVideoApp {
     }
 
     const grid = document.getElementById('video-grid');
-    if (this.history.length > 0) {
-      this.renderVideoCards(grid, this.history);
+    let cachedServerHist = null;
+    if (isAuth) {
+      cachedServerHist = this.serverHistoryCache;
+      if (!cachedServerHist || cachedServerHist.length === 0) {
+        try {
+          const raw = localStorage.getItem(histCacheKey);
+          if (raw) cachedServerHist = JSON.parse(raw);
+        } catch (e) {}
+      }
+      if ((!cachedServerHist || cachedServerHist.length === 0) && this.api._smartTvContextCache && Array.isArray(this.api._smartTvContextCache.watchHistory)) {
+        cachedServerHist = this.api._smartTvContextCache.watchHistory;
+      }
+      const cachedSrvProg = (this.api._smartTvContextCache && this.api._smartTvContextCache.serverProgress) || this.api.lastServerProgress;
+      this._syncServerProgressMap(cachedSrvProg);
+    }
+
+    const immediateList = isAuth
+      ? this.api.mergeHistories(this.history, cachedServerHist || [])
+      : this.history;
+    let renderedSig = '';
+
+    if (immediateList.length > 0) {
+      this.renderVideoCards(grid, immediateList);
+      this.focusCurrentSection();
+      renderedSig = immediateList.map(v => v.id).join(',');
     } else if (!isAuth) {
       grid.innerHTML = '<div style="color:#8b949e; font-size:22px;">История пуста</div>';
     } else {
@@ -1484,23 +1554,21 @@ class VKVideoApp {
       try {
         const serverHistory = await this.api.getServerWatchHistory(40);
         if (histSeq !== this._histRenderSeq || this.currentSection !== 'history') return;
-        if (this.api.lastServerProgress || (this.api._smartTvContextCache && this.api._smartTvContextCache.serverProgress)) {
-          const srvProgMap = (this.api._smartTvContextCache && this.api._smartTvContextCache.serverProgress) || this.api.lastServerProgress || {};
-          let changed = false;
-          for (const [vidId, srvProg] of Object.entries(srvProgMap)) {
-            if (!this.watchProgress[vidId] || (!this.watchProgress[vidId].currentTime && srvProg.currentTime > 15)) {
-              this.watchProgress[vidId] = { ...srvProg };
-              changed = true;
-            }
-          }
-          if (changed) this.saveUserScopedData('watch_progress', this.watchProgress);
-        }
+        const srvProgMap = (this.api._smartTvContextCache && this.api._smartTvContextCache.serverProgress) || this.api.lastServerProgress || {};
+        this._syncServerProgressMap(srvProgMap);
 
         const merged = this.api.mergeHistories(this.history, serverHistory);
+        this.serverHistoryCache = merged;
+        this.serverHistoryCacheTime = Date.now();
+        try {
+          localStorage.setItem(histCacheKey, JSON.stringify(merged.slice(0, 60)));
+        } catch (e) {}
+
         if (this.currentSection === 'history') {
+          const mergedSig = merged.map(v => v.id).join(',');
           const userScrolled = grid && grid.scrollTop > 80;
           const modalOrPlayerActive = this.isModalOpen() || (this.player && this.player.container.style.display !== 'none');
-          if (this.history.length === 0 || (!userScrolled && !modalOrPlayerActive)) {
+          if (!renderedSig || (mergedSig !== renderedSig && !userScrolled && !modalOrPlayerActive)) {
             const focusedEl = this.nav && this.nav.currentFocused;
             const prevFocusedId = (focusedEl && focusedEl.dataset) ? focusedEl.dataset.id : null;
             grid.innerHTML = '';
@@ -1515,24 +1583,28 @@ class VKVideoApp {
                 this.focusCurrentSection();
               }
             }
+          } else {
+            merged.forEach(v => this.refreshCardProgress(v.id));
           }
         }
       } catch (e) {
         console.warn('[App] Server history fetch warning:', e);
-        if (histSeq === this._histRenderSeq && this.currentSection === 'history' && this.history.length === 0) {
+        if (histSeq === this._histRenderSeq && this.currentSection === 'history' && !renderedSig) {
           grid.innerHTML = '<div style="color:#8b949e; font-size:22px;">История пуста</div>';
         }
       }
     }
   }
 
-  initThumbnailObserver() {
+  initThumbnailObserver(rootContainer = null) {
     if (this.thumbnailObserver) {
       try {
         this.thumbnailObserver.disconnect();
       } catch (e) {}
       this.thumbnailObserver = null;
     }
+    const isScrollGrid = Boolean(rootContainer && rootContainer.classList && rootContainer.classList.contains('video-grid'));
+    this._thumbnailObserverRoot = isScrollGrid ? rootContainer : null;
     const blankGif = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
     if (typeof IntersectionObserver !== 'undefined') {
       this.thumbnailObserver = new IntersectionObserver((entries) => {
@@ -1544,8 +1616,8 @@ class VKVideoApp {
             if (realSrc && img.getAttribute('src') !== realSrc) {
               img.src = realSrc;
             }
-          } else {
-            // Far offscreen (exceeded 1400px margin): release decoded GPU texture to protect TV memory
+          } else if (!img.dataset.keepWarm) {
+            // Release decoded GPU texture only when far beyond generous scroll buffer (~9 rows above / ~15 rows below)
             const currentSrc = img.getAttribute('src');
             if (currentSrc && currentSrc !== blankGif && !currentSrc.startsWith('data:image/svg')) {
               img.src = blankGif;
@@ -1553,9 +1625,57 @@ class VKVideoApp {
           }
         }
       }, {
-        root: null,
-        rootMargin: '1400px 0px 2400px 0px'
+        root: this._thumbnailObserverRoot,
+        rootMargin: '3200px 0px 5400px 0px'
       });
+    }
+  }
+
+  prewarmThumbUrl(url) {
+    if (!url || typeof url !== 'string' || url.startsWith('data:') || url === 'assets/splashBackground.png') return;
+    if (!this._warmedThumbUrls) this._warmedThumbUrls = new Set();
+    if (this._warmedThumbUrls.has(url)) return;
+    if (this._warmedThumbUrls.size > 500) this._warmedThumbUrls.clear();
+    this._warmedThumbUrls.add(url);
+    if (typeof Image !== 'undefined') {
+      const im = new Image();
+      im.decoding = 'async';
+      im.src = url;
+    }
+  }
+
+  prewarmVideoListThumbnails(list, maxCount = 24) {
+    if (!Array.isArray(list)) return;
+    const limit = Math.min(list.length, maxCount);
+    for (let i = 0; i < limit; i++) {
+      if (list[i] && list[i].thumbnail) this.prewarmThumbUrl(list[i].thumbnail);
+    }
+  }
+
+  prewarmThumbnailsNear(container, centerIdx = 0) {
+    if (!container || typeof container.querySelectorAll !== 'function') return;
+    const imgs = container.querySelectorAll('.card-thumb[data-src]');
+    if (!imgs || imgs.length === 0) return;
+
+    const hydrateStart = Math.max(0, centerIdx - 16);
+    const hydrateEnd = Math.min(imgs.length - 1, centerIdx + 44);
+    for (let i = hydrateStart; i <= hydrateEnd; i++) {
+      const img = imgs[i];
+      const realSrc = img && img.dataset ? img.dataset.src : '';
+      if (realSrc && img.getAttribute('src') !== realSrc) {
+        img.src = realSrc;
+      }
+      if (realSrc) {
+        if (!this._warmedThumbUrls) this._warmedThumbUrls = new Set();
+        this._warmedThumbUrls.add(realSrc);
+      }
+    }
+
+    // Warm the next 1.5–2 screens beyond DOM hydration into browser cache ahead of scroll
+    const warmEnd = Math.min(imgs.length - 1, hydrateEnd + 24);
+    for (let i = hydrateEnd + 1; i <= warmEnd; i++) {
+      const realSrc = imgs[i] && imgs[i].dataset ? imgs[i].dataset.src : '';
+      if (realSrc) this.prewarmThumbUrl(realSrc);
     }
   }
 
@@ -1587,7 +1707,7 @@ class VKVideoApp {
                data-src="${safeDataSrc}"
                alt="${safeTitle}" 
                decoding="async" 
-               ${isTopViewport ? 'loading="eager" fetchpriority="high"' : 'loading="lazy"'} 
+               ${isTopViewport ? 'fetchpriority="high"' : ''} 
                onerror="this.src='assets/splashBackground.png'">
           <div class="card-badges-row">
             ${video.isLive ? '<span class="badge-overlay-live">LIVE</span>' : ''}
@@ -1703,11 +1823,13 @@ class VKVideoApp {
       container.innerHTML = '<div style="color:var(--text-muted); font-size:22px; padding:30px;">Нет доступных полноформатных видео</div>';
       return;
     }
+    this.initThumbnailObserver(container);
     const deduped = (this.api && typeof this.api.deduplicateVideos === 'function')
       ? this.api.deduplicateVideos(list)
       : list;
     container._renderedIds = new Set();
     container._renderedTitles = new Set();
+    const fragment = document.createDocumentFragment();
     deduped.forEach((video, idx) => {
       if (!video || !video.id) return;
       container._renderedIds.add(video.id);
@@ -1715,13 +1837,26 @@ class VKVideoApp {
         const tKey = this.api.normalizeVideoTitleKey(video.title);
         if (tKey.length >= 12) container._renderedTitles.add(tKey);
       }
-      const card = this.createVideoCard(video, idx < 16);
-      if (card) container.appendChild(card);
+      // First 36 cards (9 rows = 3 screens on 4K TV) start downloading immediately
+      const card = this.createVideoCard(video, idx < 36);
+      if (card) fragment.appendChild(card);
     });
+    container.appendChild(fragment);
+
+    if (container.classList && container.classList.contains('video-grid') && !container._hasThumbScrollListener) {
+      container._hasThumbScrollListener = true;
+      container.addEventListener('scroll', () => {
+        this.onGridScrolled(container);
+      }, { passive: true });
+    }
+    this.prewarmThumbnailsNear(container, 0);
   }
 
   appendVideoCards(container, list) {
     if (!list || list.length === 0 || !container) return;
+    if (container.classList && container.classList.contains('video-grid') && (!this.thumbnailObserver || this._thumbnailObserverRoot !== container)) {
+      this.initThumbnailObserver(container);
+    }
     if (!container._renderedIds) {
       container._renderedIds = new Set();
       container.querySelectorAll('.video-card[data-id]').forEach(el => {
@@ -1732,6 +1867,7 @@ class VKVideoApp {
       container._renderedTitles = new Set();
     }
 
+    const prevCount = container.querySelectorAll('.video-card').length;
     const fragment = document.createDocumentFragment();
     list.forEach(video => {
       if (!video || !video.id) return;
@@ -1747,6 +1883,7 @@ class VKVideoApp {
       if (card) fragment.appendChild(card);
     });
     container.appendChild(fragment);
+    this.prewarmThumbnailsNear(container, Math.max(0, prevCount - 16));
 
     // Memory Guard: prune offscreen videoMap entries only when cache grows very large (> 1500 items)
     const keys = Object.keys(this.videoMap);
@@ -1763,6 +1900,16 @@ class VKVideoApp {
 
   onElementFocused(element) {
     if (!element || !element.classList || !element.classList.contains('video-card')) return;
+
+    // Proactively hydrate & warm upcoming thumbnails 4–5 screens ahead across ALL sections
+    const parentGrid = typeof element.closest === 'function' ? element.closest('.video-grid') : null;
+    if (parentGrid) {
+      const gridCards = parentGrid.querySelectorAll('.video-card');
+      const focusIdx = Array.prototype.indexOf.call(gridCards, element);
+      if (focusIdx >= 0) {
+        this.prewarmThumbnailsNear(parentGrid, focusIdx);
+      }
+    }
 
     if (this.currentSection === 'home') {
       if (this.isLoadingMoreHome || !this.hasMoreHomeVideos) return;
@@ -1875,6 +2022,16 @@ class VKVideoApp {
 
   onGridScrolled(grid) {
     if (!grid) return;
+    if (!this._scrollThumbRaf) {
+      const schedule = typeof requestAnimationFrame === 'function'
+        ? requestAnimationFrame
+        : (fn) => setTimeout(fn, 16);
+      this._scrollThumbRaf = schedule(() => {
+        this._scrollThumbRaf = null;
+        const approxRow = Math.max(0, Math.floor((grid.scrollTop || 0) / 357));
+        this.prewarmThumbnailsNear(grid, approxRow * 4);
+      });
+    }
     const nearBottom = grid.scrollTop + grid.clientHeight >= grid.scrollHeight - 2200;
     if (!nearBottom) return;
     if (this.currentSection === 'home' && !this.isLoadingMoreHome && this.hasMoreHomeVideos) {
@@ -1907,6 +2064,7 @@ class VKVideoApp {
     ).then(items => {
       if (Array.isArray(items) && items.length > 0) {
         this._prefetchedHomeBatch = { offset: offsetSnap, items };
+        this.prewarmVideoListThumbnails(items, 24);
       }
       return items || [];
     }).catch(() => []).finally(() => {
@@ -1980,6 +2138,7 @@ class VKVideoApp {
       .then(items => {
         if (Array.isArray(items) && items.length > 0) {
           this._prefetchedSubsBatch = { channelOffset: chOffset, items };
+          this.prewarmVideoListThumbnails(items, 24);
         }
         return items || [];
       })
@@ -2778,6 +2937,10 @@ class VKVideoApp {
     });
     if (this.history.length > 50) this.history.pop();
     this.saveUserScopedData('history', this.history);
+    if (Array.isArray(this.serverHistoryCache)) {
+      this.serverHistoryCache = [this.history[0], ...this.serverHistoryCache.filter(v => v.id !== video.id)].slice(0, 60);
+      this.serverHistoryCacheTime = 0;
+    }
   }
 
   showToast(text) {

@@ -37,9 +37,11 @@ class VKApi {
     this._faveCache = null;
     this._smartTvContextCache = null;
     this._smartTvContextHasFullHistory = false;
+    this._smartTvContextInFlight = null;
     this._smartTvMainSectionId = null;
     this._smartTvLibSectionId = null;
     this._smartTvHistSectionId = null;
+    this._smartTvCwBlockId = null;
     this._smartTvAllBlockId = null;
     this._smartTvAllNextFrom = null;
     this._smartTvAllExhausted = false;
@@ -58,9 +60,11 @@ class VKApi {
     this._faveCache = null;
     this._smartTvContextCache = null;
     this._smartTvContextHasFullHistory = false;
+    this._smartTvContextInFlight = null;
     this._smartTvMainSectionId = null;
     this._smartTvLibSectionId = null;
     this._smartTvHistSectionId = null;
+    this._smartTvCwBlockId = null;
     this._smartTvAllBlockId = null;
     this._smartTvAllNextFrom = null;
     this._smartTvAllExhausted = false;
@@ -1760,6 +1764,79 @@ class VKApi {
     return out;
   }
 
+  async _fetchFullServerHistorySection(libSectionId) {
+    if (!libSectionId) return [];
+    try {
+      let histSecId = this._smartTvHistSectionId && this._smartTvContextToken === this.userToken
+        ? this._smartTvHistSectionId
+        : null;
+      if (!histSecId) {
+        const libResp = await this.callMethod('catalog.getSection', {
+          section_id: libSectionId,
+          need_blocks: 1
+        }).catch(() => null);
+        const subs = (libResp && libResp.section && Array.isArray(libResp.section.subsections))
+          ? libResp.section.subsections
+          : [];
+        const histSub = subs.find(s => s && (s.icon === 'history' || (typeof s.title === 'string' && s.title.toLowerCase().includes('история'))));
+        histSecId = histSub && histSub.id ? histSub.id : null;
+        this._smartTvHistSectionId = histSecId;
+      }
+      if (!histSecId) return [];
+      const histResp = await this.callMethod('catalog.getSection', {
+        section_id: histSecId,
+        need_blocks: 1
+      }).catch(() => null);
+      if (histResp && Array.isArray(histResp.videos)) {
+        return this.formatCatalogVideos(histResp.videos, histResp.groups || [], histResp.profiles || [], 120);
+      }
+    } catch (e) {}
+    return [];
+  }
+
+  async _fetchContinueWatchingItems(cwBlockId, historyLimit = 40) {
+    if (!cwBlockId) return [];
+    const items = [];
+    const cwResp = await this.callMethod('catalog.getBlockItems', {
+      block_id: cwBlockId
+    }).catch(() => null);
+
+    if (cwResp && Array.isArray(cwResp.videos)) {
+      items.push(...this.formatCatalogVideos(cwResp.videos, cwResp.groups || [], cwResp.profiles || [], 120));
+      const nextFrom = cwResp.block && cwResp.block.next_from;
+      if (historyLimit > 20 && nextFrom) {
+        const cwResp2 = await this.callMethod('catalog.getBlockItems', {
+          block_id: cwBlockId,
+          start_from: nextFrom
+        }).catch(() => null);
+        if (cwResp2 && Array.isArray(cwResp2.videos)) {
+          items.push(...this.formatCatalogVideos(cwResp2.videos, cwResp2.groups || [], cwResp2.profiles || [], 120));
+        }
+      }
+    }
+    return items;
+  }
+
+  _buildServerProgressMap(watchHistory, nowMs, baseProgress = {}) {
+    const serverProgress = { ...baseProgress };
+    for (const v of watchHistory) {
+      if (v.viewedDuration > 15 && v.rawDuration > 30 && v.viewedDuration < v.rawDuration - 12) {
+        const pct = Math.min(100, Math.round((v.viewedDuration / v.rawDuration) * 100));
+        if (pct <= 92) {
+          serverProgress[v.id] = {
+            currentTime: Math.floor(v.viewedDuration),
+            duration: Math.floor(v.rawDuration),
+            percent: pct,
+            timestamp: nowMs,
+            fromServer: true
+          };
+          v.progressPercent = pct;
+        }
+      }
+    }
+    return serverProgress;
+  }
+
   /**
    * Fetch cross-device server Watch History ("Продолжить просмотр") + server Personal Feed ("Все")
    * from official VK Video Smart TV catalog endpoints (catalog.getVideoSmartTV -> catalog.getSectionBlocksLinks -> catalog.getBlockItems).
@@ -1770,173 +1847,158 @@ class VKApi {
 
     const nowMs = Date.now();
     const needsFullHistory = historyLimit > 20;
-    if (
-      !forceRefresh &&
-      this._smartTvContextCache &&
-      this._smartTvContextToken === this.userToken &&
-      (!needsFullHistory || this._smartTvContextHasFullHistory) &&
-      (nowMs - (this._smartTvContextCacheTime || 0) < 90000)
-    ) {
+    const tokenMatches = this._smartTvContextToken === this.userToken;
+    const cacheFresh = this._smartTvContextCache && tokenMatches && (nowMs - (this._smartTvContextCacheTime || 0) < 90000);
+
+    if (!forceRefresh && cacheFresh && (!needsFullHistory || this._smartTvContextHasFullHistory)) {
       return this._smartTvContextCache;
     }
 
-    try {
-      let mainSectionId = this._smartTvMainSectionId && this._smartTvContextToken === this.userToken
-        ? this._smartTvMainSectionId
-        : null;
-      let libSectionId = this._smartTvLibSectionId && this._smartTvContextToken === this.userToken
-        ? this._smartTvLibSectionId
-        : null;
+    if (
+      !forceRefresh &&
+      this._smartTvContextInFlight &&
+      this._smartTvContextInFlight.token === this.userToken &&
+      (!needsFullHistory || this._smartTvContextInFlight.needsFullHistory)
+    ) {
+      return this._smartTvContextInFlight.promise;
+    }
 
-      if (!mainSectionId) {
-        const smartResp = await this.callMethod('catalog.getVideoSmartTV', {
-          need_stub_blocks: 1,
-          ref: 'main'
-        }).catch(() => null);
-
-        const sections = (smartResp && smartResp.catalog && Array.isArray(smartResp.catalog.sections))
-          ? smartResp.catalog.sections
-          : [];
-        if (sections.length === 0) return empty;
-
-        const mainSec = sections.find(s => s && (s.url === 'https://vkvideo.ru' || s.title === 'Главная')) || sections[1] || sections[0];
-        if (!mainSec || !mainSec.id) return empty;
-        mainSectionId = mainSec.id;
-        this._smartTvMainSectionId = mainSectionId;
-
-        const libSec = sections.find(s => s && (s.icon === 'my' || s.title === 'Библиотека'));
-        libSectionId = libSec && libSec.id ? libSec.id : null;
-        this._smartTvLibSectionId = libSectionId;
-        this._smartTvHistSectionId = null;
-      }
-
-      const fetchFullServerHistorySection = async () => {
-        if (!needsFullHistory || !libSectionId) return [];
-        try {
-          let histSecId = this._smartTvHistSectionId && this._smartTvContextToken === this.userToken
-            ? this._smartTvHistSectionId
-            : null;
-          if (!histSecId) {
-            const libResp = await this.callMethod('catalog.getSection', {
-              section_id: libSectionId,
-              need_blocks: 1
-            }).catch(() => null);
-            const subs = (libResp && libResp.section && Array.isArray(libResp.section.subsections))
-              ? libResp.section.subsections
-              : [];
-            const histSub = subs.find(s => s && (s.icon === 'history' || (typeof s.title === 'string' && s.title.toLowerCase().includes('история'))));
-            histSecId = histSub && histSub.id ? histSub.id : null;
-            this._smartTvHistSectionId = histSecId;
-          }
-          if (!histSecId) return [];
-          const histResp = await this.callMethod('catalog.getSection', {
-            section_id: histSecId,
-            need_blocks: 1
-          }).catch(() => null);
-          if (histResp && Array.isArray(histResp.videos)) {
-            return this.formatCatalogVideos(histResp.videos, histResp.groups || [], histResp.profiles || [], 120);
-          }
-        } catch (e) {}
-        return [];
-      };
-
-      const [linksResp, fullHistoryItems] = await Promise.all([
-        this.callMethod('catalog.getSectionBlocksLinks', {
-          section_id: mainSectionId,
-          need_first_block_data: 1,
-          count: 20
-        }).catch(() => null),
-        fetchFullServerHistorySection()
-      ]);
-
-      if (!linksResp) {
-        this._smartTvMainSectionId = null;
-        return empty;
-      }
-
-      // 1. Personal server feed ("Все" first block)
-      let personalFeedVideos = [];
-      const fbd = linksResp.first_block_data;
-      if (fbd && Array.isArray(fbd.videos)) {
-        personalFeedVideos = this.formatCatalogVideos(fbd.videos, fbd.groups || [], fbd.profiles || [], 180)
-          .map(v => ({ ...v, isRecommended: true, isPersonalFeed: true }));
-      }
-
-      // 2. Server-side Watch History ("История просмотра" + "Продолжить просмотр" block) & save "Все" block cursor
-      const blocks = Array.isArray(linksResp.blocks) ? linksResp.blocks : [];
-      const allBlock = blocks.find(b => b && typeof b.title === 'string' && b.title.trim().toLowerCase() === 'все') || blocks[0];
-      this._smartTvAllBlockId = (allBlock && allBlock.block_id) ? allBlock.block_id : null;
-      this._smartTvAllNextFrom = (fbd && fbd.next_from) || (allBlock && allBlock.next_from) || null;
-      const cwBlock = blocks.find(b => b && typeof b.title === 'string' && b.title.toLowerCase().includes('продолжить')) || blocks[1];
-
-      let watchHistory = [];
-      const seenHistIds = new Set();
-      const pushHistItem = (item) => {
-        if (item && item.id && !seenHistIds.has(item.id)) {
-          seenHistIds.add(item.id);
-          watchHistory.push(item);
-        }
-      };
-      for (const hItem of fullHistoryItems) {
-        pushHistItem(hItem);
-      }
-
-      const serverProgress = {};
-
-      if (cwBlock && cwBlock.block_id) {
-        const cwResp = await this.callMethod('catalog.getBlockItems', {
-          block_id: cwBlock.block_id
-        }).catch(() => null);
-
-        if (cwResp && Array.isArray(cwResp.videos)) {
-          for (const item of this.formatCatalogVideos(cwResp.videos, cwResp.groups || [], cwResp.profiles || [], 120)) {
-            pushHistItem(item);
-          }
-
-          const nextFrom = cwResp.block && cwResp.block.next_from;
-          if (historyLimit > 20 && nextFrom) {
-            const cwResp2 = await this.callMethod('catalog.getBlockItems', {
-              block_id: cwBlock.block_id,
-              start_from: nextFrom
-            }).catch(() => null);
-            if (cwResp2 && Array.isArray(cwResp2.videos)) {
-              for (const item of this.formatCatalogVideos(cwResp2.videos, cwResp2.groups || [], cwResp2.profiles || [], 120)) {
-                pushHistItem(item);
-              }
+    const runPromise = (async () => {
+      try {
+        // Fast history upgrade path: Home already loaded personal feed & section/block IDs within 90s;
+        // fetch ONLY full library history + continue-watching items in parallel instead of re-fetching Home blocks.
+        if (
+          !forceRefresh &&
+          cacheFresh &&
+          needsFullHistory &&
+          (this._smartTvLibSectionId || this._smartTvCwBlockId)
+        ) {
+          const [fullHistoryItems, cwItems] = await Promise.all([
+            this._fetchFullServerHistorySection(this._smartTvLibSectionId),
+            this._fetchContinueWatchingItems(this._smartTvCwBlockId, historyLimit)
+          ]);
+          const watchHistory = [];
+          const seenHistIds = new Set();
+          for (const hItem of [...fullHistoryItems, ...cwItems]) {
+            if (hItem && hItem.id && !seenHistIds.has(hItem.id)) {
+              seenHistIds.add(hItem.id);
+              watchHistory.push(hItem);
             }
           }
+          const serverProgress = this._buildServerProgressMap(
+            watchHistory,
+            nowMs,
+            this._smartTvContextCache.serverProgress || {}
+          );
+          const upgradedCtx = {
+            watchHistory: watchHistory.slice(0, historyLimit),
+            personalFeedVideos: this._smartTvContextCache.personalFeedVideos || [],
+            serverProgress
+          };
+          this._smartTvContextCache = upgradedCtx;
+          this._smartTvContextToken = this.userToken;
+          this._smartTvContextCacheTime = nowMs;
+          this._smartTvContextHasFullHistory = true;
+          return upgradedCtx;
         }
-      }
 
-      for (const v of watchHistory) {
-        if (v.viewedDuration > 15 && v.rawDuration > 30 && v.viewedDuration < v.rawDuration - 12) {
-          const pct = Math.min(100, Math.round((v.viewedDuration / v.rawDuration) * 100));
-          if (pct <= 92) {
-            serverProgress[v.id] = {
-              currentTime: Math.floor(v.viewedDuration),
-              duration: Math.floor(v.rawDuration),
-              percent: pct,
-              timestamp: nowMs,
-              fromServer: true
-            };
-            v.progressPercent = pct;
+        let mainSectionId = this._smartTvMainSectionId && this._smartTvContextToken === this.userToken
+          ? this._smartTvMainSectionId
+          : null;
+        let libSectionId = this._smartTvLibSectionId && this._smartTvContextToken === this.userToken
+          ? this._smartTvLibSectionId
+          : null;
+
+        if (!mainSectionId) {
+          const smartResp = await this.callMethod('catalog.getVideoSmartTV', {
+            need_stub_blocks: 1,
+            ref: 'main'
+          }).catch(() => null);
+
+          const sections = (smartResp && smartResp.catalog && Array.isArray(smartResp.catalog.sections))
+            ? smartResp.catalog.sections
+            : [];
+          if (sections.length === 0) return empty;
+
+          const mainSec = sections.find(s => s && (s.url === 'https://vkvideo.ru' || s.title === 'Главная')) || sections[1] || sections[0];
+          if (!mainSec || !mainSec.id) return empty;
+          mainSectionId = mainSec.id;
+          this._smartTvMainSectionId = mainSectionId;
+
+          const libSec = sections.find(s => s && (s.icon === 'my' || s.title === 'Библиотека'));
+          libSectionId = libSec && libSec.id ? libSec.id : null;
+          this._smartTvLibSectionId = libSectionId;
+          this._smartTvHistSectionId = null;
+          this._smartTvCwBlockId = null;
+          this._smartTvContextToken = this.userToken;
+        }
+
+        const [linksResp, fullHistoryItems] = await Promise.all([
+          this.callMethod('catalog.getSectionBlocksLinks', {
+            section_id: mainSectionId,
+            need_first_block_data: 1,
+            count: 20
+          }).catch(() => null),
+          needsFullHistory ? this._fetchFullServerHistorySection(libSectionId) : Promise.resolve([])
+        ]);
+
+        if (!linksResp) {
+          this._smartTvMainSectionId = null;
+          return empty;
+        }
+
+        // 1. Personal server feed ("Все" first block)
+        let personalFeedVideos = [];
+        const fbd = linksResp.first_block_data;
+        if (fbd && Array.isArray(fbd.videos)) {
+          personalFeedVideos = this.formatCatalogVideos(fbd.videos, fbd.groups || [], fbd.profiles || [], 180)
+            .map(v => ({ ...v, isRecommended: true, isPersonalFeed: true }));
+        }
+
+        // 2. Server-side Watch History ("История просмотра" + "Продолжить просмотр" block) & save "Все" block cursor
+        const blocks = Array.isArray(linksResp.blocks) ? linksResp.blocks : [];
+        const allBlock = blocks.find(b => b && typeof b.title === 'string' && b.title.trim().toLowerCase() === 'все') || blocks[0];
+        this._smartTvAllBlockId = (allBlock && allBlock.block_id) ? allBlock.block_id : null;
+        this._smartTvAllNextFrom = (fbd && fbd.next_from) || (allBlock && allBlock.next_from) || null;
+        const cwBlock = blocks.find(b => b && typeof b.title === 'string' && b.title.toLowerCase().includes('продолжить')) || blocks[1];
+        this._smartTvCwBlockId = (cwBlock && cwBlock.block_id) ? cwBlock.block_id : null;
+
+        const cwItems = await this._fetchContinueWatchingItems(this._smartTvCwBlockId, historyLimit);
+        const watchHistory = [];
+        const seenHistIds = new Set();
+        for (const item of [...fullHistoryItems, ...cwItems]) {
+          if (item && item.id && !seenHistIds.has(item.id)) {
+            seenHistIds.add(item.id);
+            watchHistory.push(item);
           }
         }
-      }
 
-      const ctx = {
-        watchHistory: watchHistory.slice(0, historyLimit),
-        personalFeedVideos,
-        serverProgress
-      };
-      this._smartTvContextCache = ctx;
-      this._smartTvContextToken = this.userToken;
-      this._smartTvContextCacheTime = nowMs;
-      this._smartTvContextHasFullHistory = needsFullHistory;
-      return ctx;
-    } catch (e) {
-      console.warn('[VKApi] getSmartTVServerContext error:', e);
-      return empty;
+        const serverProgress = this._buildServerProgressMap(watchHistory, nowMs);
+
+        const ctx = {
+          watchHistory: watchHistory.slice(0, historyLimit),
+          personalFeedVideos,
+          serverProgress
+        };
+        this._smartTvContextCache = ctx;
+        this._smartTvContextToken = this.userToken;
+        this._smartTvContextCacheTime = nowMs;
+        this._smartTvContextHasFullHistory = needsFullHistory;
+        return ctx;
+      } catch (e) {
+        console.warn('[VKApi] getSmartTVServerContext error:', e);
+        return empty;
+      }
+    })();
+
+    const inFlightEntry = { token: this.userToken, needsFullHistory, promise: runPromise };
+    this._smartTvContextInFlight = inFlightEntry;
+    try {
+      return await runPromise;
+    } finally {
+      if (this._smartTvContextInFlight === inFlightEntry) {
+        this._smartTvContextInFlight = null;
+      }
     }
   }
 
