@@ -837,3 +837,102 @@ test('VideoPlayer - black-screen prevention: Direct play() rejection falls back 
     delete win.shaka;
   }
 });
+
+test('VideoPlayer - black-screen hardening: Direct/HLS await Shaka destroy, queued pause/canplay keep watchdog armed, same-session AbortError retries play()', async () => {
+  const app = new MockApp();
+  const player = new VideoPlayer(app);
+  const origPlay = player.video.play;
+
+  try {
+    // 1. Queued non-user 'pause' and 'canplay' events must NOT disarm startup stallWatchdog
+    player.video.paused = true;
+    player.video.play = () => new Promise(() => {}); // hangs intentionally
+    player.loadAndPlay({
+      id: '-2001_1',
+      title: 'Watchdog Survival Test',
+      streams: { mp4_2160: 'https://cdn.vk.com/hang.mp4', hls: 'https://cdn.vk.com/hang.m3u8' }
+    });
+    assert.ok(player.stallWatchdogTimer, 'Watchdog must be armed on Direct startup');
+    player.video.dispatchEvent({ type: 'pause' });
+    assert.ok(player.stallWatchdogTimer, 'Async non-user pause event (from cleanupEngines) must NOT clear startup watchdog');
+    player.video.dispatchEvent({ type: 'canplay' });
+    assert.ok(player.stallWatchdogTimer, 'canplay event must NOT clear startup watchdog before actual playback progress');
+    player.close();
+
+    // 2. Direct MP4 must wait for prior Shaka async destroy() before assigning video.src
+    const seq = [];
+    let finishDestroy = null;
+    class SlowDestroyShaka {
+      static isBrowserSupported() { return true; }
+      configure() {}
+      getNetworkingEngine() { return { registerRequestFilter() {} }; }
+      addEventListener() {}
+      async load() {}
+      getVariantTracks() {
+        return [{ id: 1, height: 2160, width: 3840, bandwidth: 9000000, videoCodec: 'vp09.00.50.08', active: true }];
+      }
+      selectVariantTrack() {}
+      destroy() {
+        seq.push('shaka_destroy_start');
+        return new Promise(res => {
+          finishDestroy = () => {
+            seq.push('shaka_destroy_done');
+            res();
+          };
+        });
+      }
+    }
+    globalThis.shaka = { Player: SlowDestroyShaka };
+    win.shaka = globalThis.shaka;
+    player.video.play = () => Promise.resolve();
+
+    await player.loadAndPlay({
+      id: '-2001_2',
+      title: 'Shaka Video',
+      streams: { dash_webm: 'https://cdn.vk.com/s.mpd' }
+    });
+    await new Promise(r => setTimeout(r, 10));
+
+    // Close Shaka video (starts async destroy) and immediately launch Direct MP4 video
+    player.close();
+    player.video.src = '';
+    const directPromise = player.loadAndPlay({
+      id: '-2001_3',
+      title: 'Direct After Shaka',
+      streams: { mp4_2160: 'https://cdn.vk.com/after_shaka.mp4' }
+    });
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(player.video.src, '', 'Direct playDirect() must wait for Shaka destroy() before setting video.src');
+    finishDestroy();
+    await directPromise;
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(player.video.src, 'https://cdn.vk.com/after_shaka.mp4', 'Direct video.src must be set cleanly after Shaka destroy settles');
+    assert.deepEqual(seq, ['shaka_destroy_start', 'shaka_destroy_done']);
+    player.close();
+
+    // 3. Same-session AbortError must retry play() once instead of silently stalling on a black screen
+    let playAttempts = 0;
+    player.video.play = () => {
+      playAttempts++;
+      if (playAttempts === 1) {
+        const err = new Error('The play() request was interrupted');
+        err.name = 'AbortError';
+        return Promise.reject(err);
+      }
+      return Promise.resolve();
+    };
+    player.loadAndPlay({
+      id: '-2001_4',
+      title: 'AbortError Retry Test',
+      streams: { mp4_2160: 'https://cdn.vk.com/retry.mp4' }
+    });
+    await new Promise(r => setTimeout(r, 320));
+    assert.equal(playAttempts, 2, 'Same-session AbortError must retry video.play() automatically');
+    assert.equal(player.isPlaying, true, 'Player should transition to isPlaying after AbortError retry succeeds');
+  } finally {
+    player.video.play = origPlay;
+    player.close();
+    delete globalThis.shaka;
+    delete win.shaka;
+  }
+});

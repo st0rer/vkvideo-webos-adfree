@@ -33,15 +33,20 @@ class SpatialNavigation {
       this.setFocus(target, false);
     });
 
+    // Capture phase ensures pointer click focuses the clicked control BEFORE its handler runs,
+    // so handlers that close modals, switch views, or restore focus are never overwritten on bubble.
     document.addEventListener('click', (e) => {
-      const target = e.target.closest('.focusable');
-      if (!target) return;
+      const target = e.target && typeof e.target.closest === 'function' ? e.target.closest('.focusable') : null;
+      if (!target || target === this.currentFocused) return;
+      if (typeof document !== 'undefined' && document.body && !document.body.contains(target)) return;
       if (this.app.isModalOpen && this.app.isModalOpen()) {
         const activeModal = Array.from(document.querySelectorAll('.modal-overlay')).find(m => m.style.display === 'flex');
         if (activeModal && !activeModal.contains(target)) return;
+      } else if (this.app.player && this.app.player.container.style.display !== 'none') {
+        if (!this.app.player.container.contains(target)) return;
       }
       this.setFocus(target, false);
-    });
+    }, true);
 
     // Expand sidebar on hover / pointer
     this.sidebar.addEventListener('mouseenter', () => {

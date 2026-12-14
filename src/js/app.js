@@ -1099,7 +1099,7 @@ class VKVideoApp {
           </div>
           <div class="quick-tags-grid" id="quick-tags-grid">
             ${tags.map(tag => {
-              const cleanQuery = tag.replace(/^[🔥#]\s*/, '');
+              const cleanQuery = tag.replace(/^(?:🔥|#)\s*/u, '');
               return `<button class="quick-tag focusable" data-query="${this.escapeHtml(cleanQuery)}">${this.escapeHtml(tag)}</button>`;
             }).join('')}
           </div>
@@ -2784,6 +2784,10 @@ class VKVideoApp {
       this.player.close();
       return;
     }
+    if (this.nav && this.nav.currentFocused && typeof this.nav.currentFocused.closest === 'function' && this.nav.currentFocused.closest('#sidebar')) {
+      this.focusCurrentSection(true);
+      return;
+    }
     if (this.currentChannel) {
       const prev = this.currentChannel.previousSection || 'home';
       this.currentChannel = null;
@@ -2891,11 +2895,13 @@ class VKVideoApp {
     return `${day} ${month} ${year}`;
   }
 
-  focusCurrentSection() {
-    setTimeout(() => {
+  focusCurrentSection(forceFromSidebar = false) {
+    clearTimeout(this._focusSectionTimer);
+    this._focusSectionTimer = setTimeout(() => {
+      this._focusSectionTimer = null;
       if (this.isModalOpen() || (this.player && this.player.container.style.display !== 'none')) return;
       const activeNav = document.querySelector('.nav-item.active');
-      if (this.nav && this.nav.currentFocused && document.getElementById('sidebar').contains(this.nav.currentFocused)) {
+      if (!forceFromSidebar && this.nav && this.nav.currentFocused && document.getElementById('sidebar').contains(this.nav.currentFocused)) {
         if (!this.isNavigatingSection) return;
       }
       let target = null;
@@ -2903,7 +2909,10 @@ class VKVideoApp {
         target = document.querySelector('#subs-channels-row .channel-chip.focusable')
           || document.querySelector('#subs-feed-grid .video-card.focusable')
           || document.querySelector('#main-content .focusable');
-      } else if (this.currentSection === 'search' || this.currentSection === 'direct') {
+      } else if (this.currentSection === 'search') {
+        target = document.querySelector('#search-results-grid .video-card.focusable')
+          || document.querySelector('#main-content .focusable');
+      } else if (this.currentSection === 'direct') {
         target = document.querySelector('#main-content .focusable');
       } else {
         target = document.querySelector('#main-content .video-card.focusable')
