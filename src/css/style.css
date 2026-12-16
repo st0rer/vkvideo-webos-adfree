@@ -89,8 +89,8 @@ html, body {
 
 #sidebar.expanded,
 #sidebar:focus-within,
-#sidebar:hover {
-  width: 330px; /* Expanded width when focused */
+body.pointer-active #sidebar:hover {
+  width: 330px; /* Expanded width when focused or pointed */
 }
 
 .brand {
@@ -122,7 +122,7 @@ html, body {
 
 #sidebar.expanded .brand-title,
 #sidebar:focus-within .brand-title,
-#sidebar:hover .brand-title {
+body.pointer-active #sidebar:hover .brand-title {
   opacity: 1;
 }
 
@@ -183,7 +183,7 @@ html, body {
 
 #sidebar.expanded .nav-item span,
 #sidebar:focus-within .nav-item span,
-#sidebar:hover .nav-item span {
+body.pointer-active #sidebar:hover .nav-item span {
   opacity: 1;
 }
 
@@ -249,7 +249,7 @@ html, body {
 
 #sidebar.expanded .user-info,
 #sidebar:focus-within .user-info,
-#sidebar:hover .user-info {
+body.pointer-active #sidebar:hover .user-info {
   opacity: 1;
 }
 
@@ -946,7 +946,7 @@ html, body {
   transition: all 0.2s ease;
 }
 
-.quick-tag:hover, .quick-tag.focused {
+body.pointer-active .quick-tag:hover, .quick-tag.focused {
   background: var(--accent-color);
   color: #ffffff;
   border-color: var(--accent-color);
@@ -1661,7 +1661,7 @@ html, body {
 }
 
 .channel-chip.focused,
-.channel-chip:hover {
+body.pointer-active .channel-chip:hover {
   background: var(--card-hover);
   border-color: #ffffff;
   outline: 4px solid var(--focus-ring);

@@ -1733,7 +1733,7 @@ class VKVideoApp {
         this.thumbnailObserver.observe(img);
       }
 
-      // Pointer / Air mouse long-press handling
+      // Magic Remote pointer long-press & click handling (gated when pointer is active)
       let longPressTimer = null;
       let isLongPressed = false;
 
@@ -1759,9 +1759,6 @@ class VKVideoApp {
       card.addEventListener('mousedown', handlePressStart);
       card.addEventListener('mouseup', handlePressEnd);
       card.addEventListener('mouseleave', handlePressEnd);
-      card.addEventListener('touchstart', handlePressStart, { passive: true });
-      card.addEventListener('touchend', handlePressEnd);
-
       card.addEventListener('contextmenu', (e) => {
         e.preventDefault();
         this.openVideoContextMenu(video);
@@ -2777,10 +2774,8 @@ class VKVideoApp {
         if (typeof this.player.cancelSeek === 'function') this.player.cancelSeek();
         return;
       }
-      if (this.player.osd && !this.player.osd.classList.contains('hidden')) {
-        this.player.hideOSD();
-        return;
-      }
+      // Single Back press always exits playback cleanly (OSD can be hidden manually with Down or fades out automatically;
+      // avoids Magic Remote micro-movements re-waking OSD and trapping the user in the player).
       this.player.close();
       return;
     }

@@ -573,12 +573,23 @@ class VideoPlayer {
     this.video.addEventListener('ended', () => this.onEnded());
     this.video.addEventListener('error', (e) => this.onError(e));
 
-    // Reset OSD timeout on mouse/pointer movement unless actively seeking
-    window.addEventListener('mousemove', () => {
-      if (!this.isSeeking) {
-        this.wakeOSD();
+    // Wake OSD on intentional Magic Remote pointer movement only (ignores micro-jitter, hidden player, and post-hide cooldown)
+    this._lastMouseX = null;
+    this._lastMouseY = null;
+    this._lastHideOsdMs = 0;
+    window.addEventListener('mousemove', (e) => {
+      if (!this.container || this.container.style.display === 'none' || this.isSeeking) return;
+      if (this.app && this.app.nav && !this.app.nav.pointerActive) return;
+      if (Date.now() - (this._lastHideOsdMs || 0) < 800) return;
+      const x = e && typeof e.clientX === 'number' ? e.clientX : null;
+      const y = e && typeof e.clientY === 'number' ? e.clientY : null;
+      if (x !== null && y !== null && this._lastMouseX !== null && this._lastMouseY !== null) {
+        if (Math.hypot(x - this._lastMouseX, y - this._lastMouseY) < 18) return;
       }
-    });
+      this._lastMouseX = x;
+      this._lastMouseY = y;
+      this.wakeOSD();
+    }, { passive: true });
   }
 
   /**
@@ -1421,6 +1432,7 @@ class VideoPlayer {
 
   hideOSD() {
     clearTimeout(this.osdTimeout);
+    this._lastHideOsdMs = Date.now();
     const hadPendingSeek = Boolean(this.seekCommitTimer || this.isSeeking);
     this.cancelSeek();
     if (hadPendingSeek && this.osd) this.osd.classList.remove('seeking');

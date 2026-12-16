@@ -13,16 +13,50 @@ class SpatialNavigation {
     this.isOkLongPressed = false;
     this.blockModalClickUntil = 0;
     this.shelfFocusMemory = {};
+    this.pointerActive = false;
+    this._lastPointerX = null;
+    this._lastPointerY = null;
+    this._lastKeyNavMs = 0;
     this.init();
+  }
+
+  _setPointerActive(active) {
+    const next = Boolean(active);
+    if (this.pointerActive === next) return;
+    this.pointerActive = next;
+    if (typeof document !== 'undefined' && document.body && document.body.classList) {
+      document.body.classList.toggle('pointer-active', next);
+    }
   }
 
   init() {
     window.addEventListener('keydown', (e) => this.handleKeyDown(e));
     window.addEventListener('keyup', (e) => this.handleKeyUp(e));
 
-    // Handle Magic Remote air mouse pointer interactions
+    // Official LG webOS Magic Remote cursor visibility event:
+    // Automatically toggles pointer mode only when the user actually waves the Magic Remote.
+    document.addEventListener('cursorStateChange', (e) => {
+      const visible = Boolean(e && e.detail && e.detail.visibility);
+      this._setPointerActive(visible);
+    });
+
+    // Activate pointer mode on meaningful movement (>= 14px) outside the 400ms post-D-pad cooldown
+    window.addEventListener('mousemove', (e) => {
+      if (Date.now() - (this._lastKeyNavMs || 0) < 400) return;
+      const x = e && typeof e.clientX === 'number' ? e.clientX : null;
+      const y = e && typeof e.clientY === 'number' ? e.clientY : null;
+      if (x !== null && y !== null && this._lastPointerX !== null && this._lastPointerY !== null) {
+        if (Math.hypot(x - this._lastPointerX, y - this._lastPointerY) < 14) return;
+      }
+      this._lastPointerX = x;
+      this._lastPointerY = y;
+      this._setPointerActive(true);
+    }, { passive: true });
+
+    // Handle Magic Remote hover ONLY when pointer is genuinely active (never steals D-pad focus)
     document.addEventListener('mouseover', (e) => {
-      const target = e.target.closest('.focusable');
+      if (!this.pointerActive) return;
+      const target = e.target && typeof e.target.closest === 'function' ? e.target.closest('.focusable') : null;
       if (!target || target === this.currentFocused) return;
       if (this.app.isModalOpen && this.app.isModalOpen()) {
         const activeModal = Array.from(document.querySelectorAll('.modal-overlay')).find(m => m.style.display === 'flex');
@@ -33,7 +67,7 @@ class SpatialNavigation {
       this.setFocus(target, false);
     });
 
-    // Capture phase ensures pointer click focuses the clicked control BEFORE its handler runs,
+    // Capture-phase click focuses the clicked control BEFORE its handler runs,
     // so handlers that close modals, switch views, or restore focus are never overwritten on bubble.
     document.addEventListener('click', (e) => {
       const target = e.target && typeof e.target.closest === 'function' ? e.target.closest('.focusable') : null;
@@ -48,8 +82,11 @@ class SpatialNavigation {
       this.setFocus(target, false);
     }, true);
 
-    // Expand sidebar on hover / pointer
+    // Expand sidebar on pointer hover ONLY when pointer is active and no modal/player covers the screen
     this.sidebar.addEventListener('mouseenter', () => {
+      if (!this.pointerActive) return;
+      if (this.app.isModalOpen && this.app.isModalOpen()) return;
+      if (this.app.player && this.app.player.container.style.display !== 'none') return;
       this.sidebar.classList.add('expanded');
     });
     this.sidebar.addEventListener('mouseleave', () => {
@@ -58,22 +95,10 @@ class SpatialNavigation {
       }
     });
 
-    // Handle LG Magic Remote Wheel scroll
+    // Magic Remote scroll wheel: smoothly scrolls menu grids only (does NOT accidentally seek during playback)
     window.addEventListener('wheel', (e) => {
-      if (this.app.player && this.app.player.container.style.display !== 'none') {
-        if (this.app.player.currentVideo && this.app.player.currentVideo.isLive) return;
-        if (e.deltaY < 0) this.app.player.seekProgressive(10);
-        else if (e.deltaY > 0) this.app.player.seekProgressive(-10);
-        return;
-      }
-      const showcase = document.getElementById('home-showcase-container');
-      if (showcase) {
-        showcase.scrollBy({ top: e.deltaY * 1.6, behavior: 'auto' });
-        if (this.app && typeof this.app.onShowcaseScrolled === 'function') {
-          this.app.onShowcaseScrolled(showcase);
-        }
-        return;
-      }
+      if (this.app.player && this.app.player.container.style.display !== 'none') return;
+      if (this.app.isModalOpen && this.app.isModalOpen()) return;
       const grid = document.querySelector('.video-grid') || document.getElementById('search-results-grid');
       if (grid) {
         grid.scrollBy({ top: e.deltaY * 1.6, behavior: 'auto' });
@@ -86,6 +111,9 @@ class SpatialNavigation {
 
   handleKeyDown(e) {
     const key = e.keyCode || e.which;
+    // Any physical remote key immediately switches back to crisp D-pad mode
+    this._lastKeyNavMs = Date.now();
+    this._setPointerActive(false);
 
     // Media Keys
     if (key === 415) { // Play
@@ -131,9 +159,13 @@ class SpatialNavigation {
       return;
     }
 
-    // Back Key Handling (LG Magic Remote Back)
-    if (key === 461 || key === 27) {
-      this.app.handleBack();
+    // Back Key Handling (LG Magic Remote Back / Escape / Backspace outside inputs)
+    const isInputTarget = Boolean(e.target && ['INPUT', 'TEXTAREA'].includes(e.target.tagName));
+    const isBackKey = key === 461 || key === 27 || (key === 8 && !isInputTarget) || e.key === 'GoBack' || e.key === 'BrowserBack';
+    if (isBackKey) {
+      if (!e.repeat) {
+        this.app.handleBack();
+      }
       e.preventDefault();
       return;
     }
